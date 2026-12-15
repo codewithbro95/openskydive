@@ -5,36 +5,43 @@ import Observation
 @Observable
 final class Session {
     enum Phase: String {
-        case idle = "Ready", listening = "Listening", starting = "Preparing", reading = "Reading screen"
-        case acting = "Working", review = "Review action", done = "Finished", stopped = "Stopped", failed = "Needs attention"
-
-        var isWorking: Bool { [.starting, .reading, .acting, .review].contains(self) }
+        case idle = "Paused", connecting = "Starting", listening = "Listening"
+        case thinking = "Thinking", acting = "Working", review = "Review"
+        var isWorking: Bool { [.thinking, .acting, .review].contains(self) }
     }
 
     enum RuntimeState: Equatable {
         case unchecked, checking, ready, missing, offline
     }
 
-    struct Entry: Identifiable {
-        let id = UUID()
-        let icon: String
-        let title: String
-        let detail: String
-    }
-
     struct Review {
-        let explanation: String
         let action: String
     }
 
-    var draft = ""
-    var mode: SessionMode = .guide
-    var phase: Phase = .idle
-    var message = "Ask for guidance or give Open Skydive a task."
-    var currentTask = ""
-    var appName = ""
-    var entries: [Entry] = []
-    var review: Review?
+    private enum FollowUp {
+        case model(request: String, question: String, mode: SessionMode)
+        case mail(MailRequest)
+    }
+
+    let voice = VoiceInput()
+    var voiceEnabled: Bool { voice.enabled }
+    var microphoneActive: Bool { voice.active }
+    private var operation: Phase?
+    var phase: Phase {
+        if let operation { return operation }
+        if voice.active { return .listening }
+        return voice.enabled ? .connecting : .idle
+    }
+
+    private(set) var note: String? { didSet { overlay.updateNote(self) } }
+    private(set) var review: Review? { didSet { overlay.updateNote(self) } }
+    var listenAtLaunch = UserDefaults.standard.object(forKey: "listenAtLaunch") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(listenAtLaunch, forKey: "listenAtLaunch") }
+    }
+    var mode = SessionMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .control {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode") }
+    }
+    var voicePermissions = false
     var runtime: RuntimeState = .unchecked
     var screenAllowed = CGPreflightScreenCaptureAccess()
     var controlAllowed = AXIsProcessTrusted()
@@ -52,51 +59,50 @@ final class Session {
         }
     }
 
-    @ObservationIgnored weak var console: NSWindow?
     @ObservationIgnored private var work: Task<Void, Never>?
-    @ObservationIgnored private var voiceTask: Task<Void, Never>?
     @ObservationIgnored private var modelTask: Task<Void, Never>?
+    @ObservationIgnored private var clearTask: Task<Void, Never>?
     @ObservationIgnored private var response: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var activityMonitor: Any?
-    @ObservationIgnored private var lastApp: NSRunningApplication?
-    @ObservationIgnored private var activationObserver: NSObjectProtocol?
-    @ObservationIgnored private let speech = Dictation()
-    @ObservationIgnored private let overlay = DesktopOverlay()
-    @ObservationIgnored private let ownPID = ProcessInfo.processInfo.processIdentifier
+    @ObservationIgnored private var followUp: FollowUp?
+    @ObservationIgnored private var conversation = [String]()
+    @ObservationIgnored private var pendingRequest: String?
+    @ObservationIgnored let overlay = DesktopOverlay()
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
 
-    init() {
-        remember(NSWorkspace.shared.frontmostApplication)
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] note in
-            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            MainActor.assumeIsolated { self?.remember(app) }
-        }
+    func launch() {
+        showHUD()
+        voice.onUtterance = { [weak self] text in self?.receive(text) }
+        voice.onError = { [weak self] message in self?.say(message, hold: true) }
+        refreshPermissions()
+        if listenAtLaunch { voice.start() }
     }
 
-    private func remember(_ app: NSRunningApplication?) {
-        guard let app, app.processIdentifier != ownPID, app.activationPolicy == .regular else { return }
-        lastApp = app
+    func showHUD() {
+        overlay.show(session: self, screen: NSScreen.main)
     }
 
-    func showConsole() {
-        remember(NSWorkspace.shared.frontmostApplication)
-        if phase.isWorking { stop() }
-        overlay.hide()
-        NSApp.activate()
-        console?.makeKeyAndOrderFront(nil)
-    }
-
-    func clearPointer() { overlay.clearPointer() }
-
-    func dismissOverlay() {
+    func clearNote() {
+        clearTask?.cancel()
+        note = nil
         overlay.clearPointer()
-        overlay.hide()
+    }
+
+    func say(_ text: String, hold: Bool = false) {
+        clearTask?.cancel()
+        let words = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        note = words.count <= 144 ? words : String(words.prefix(141)) + "…"
+        guard !hold else { return }
+        clearTask = Task {
+            try? await Task.sleep(for: .seconds(max(4, min(12, words.count / 12))))
+            if !Task.isCancelled { clearNote() }
+        }
     }
 
     func refreshPermissions() {
         screenAllowed = CGPreflightScreenCaptureAccess()
         controlAllowed = AXIsProcessTrusted()
+        voicePermissions = Dictation.authorized
     }
 
     func requestScreen() {
@@ -110,7 +116,7 @@ final class Session {
         refreshPermissions()
     }
 
-    private func openPrivacy(_ page: String) {
+    func openPrivacy(_ page: String) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(page)") {
             NSWorkspace.shared.open(url)
         }
@@ -174,111 +180,148 @@ final class Session {
     var isDownloading: Bool { modelTask != nil && download != nil }
 
     func toggleVoice() {
-        if phase == .listening {
-            stopVoice()
-            return
-        }
-        guard !phase.isWorking else { return }
-        let original = draft
-        phase = .listening
-        message = "Listening on this Mac. Select the microphone again to use the transcript."
-        voiceTask = Task {
-            do {
-                try await speech.start { self.draft = $0 } finish: { error in
-                    self.voiceTask = nil
-                    self.phase = error == nil || self.draft != original ? .idle : .failed
-                    self.message = self.phase == .failed ? error!.localizedDescription : "Voice input is ready to run."
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                stopVoice()
-                phase = .failed
-                message = error.localizedDescription
-            }
+        if voice.enabled { stop() }
+        else {
+            showHUD()
+            if followUp == nil { clearNote() }
+            voice.start()
         }
     }
 
-    private func stopVoice() {
-        voiceTask?.cancel()
-        voiceTask = nil
-        speech.stop()
-        phase = .idle
-        message = "Voice input is ready to run."
-    }
-
-    func start() {
-        guard work == nil else { return }
-        let request = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !request.isEmpty else { return }
-        if phase == .listening { stopVoice() }
-        let launchOnly = mode == .control ? Self.exactAppName(request) : nil
-        refreshPermissions()
-        if launchOnly == nil, !screenAllowed || (mode == .control && !controlAllowed) {
-            phase = .failed
-            message = !screenAllowed ? SkydiveError.screenPermission.localizedDescription : SkydiveError.accessibilityPermission.localizedDescription
+    func receive(_ input: String) {
+        let request = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let command = SpokenIntent.clean(request)
+        guard !command.isEmpty else { return }
+        switch command {
+        case "stop listening", "pause listening", "go to sleep", "pause":
+            stop()
+            return
+        case "stop", "skydive stop", "cancel", "never mind", "nevermind", "forget it":
+            cancelWork()
+            return
+        default:
+            break
+        }
+        if review != nil {
+            if ["allow once", "yes allow once", "go ahead", "yes go ahead"].contains(command) { approve(true) }
+            if ["no", "skip", "don't", "skip it"].contains(command) { approve(false) }
+            return
+        }
+        if work != nil {
+            pendingRequest = request
+            work?.cancel()
             return
         }
 
-        let selectedMode = mode
-        let namedControls = NamedControl.plan(request, mode: selectedMode)
-        let client = engine
-        let previousApp = lastApp
-        currentTask = request
-        draft = ""
-        entries = []
-        appName = ""
-        phase = .starting
-        if let launchOnly {
-            message = "Opening \(launchOnly)…"
-        } else {
-            message = namedControls == nil ? "Connecting to the local model…" : "Finding the named control…"
-        }
-        overlay.clearPointer()
+        clearNote()
+        let prior = followUp
+        followUp = nil
+        operation = .thinking
         let capture = DesktopCapture()
         work = Task {
-            var showedOverlay = false
             do {
-                if let launchOnly {
-                    try await DesktopInput.open(launchOnly)
-                    try Task.checkCancellation()
-                    add("arrow.up.right.square", "Opened \(launchOnly)", "Launched directly with macOS.")
-                    phase = .done
-                    message = "Opened \(launchOnly)."
-                } else {
-                    if namedControls == nil { try await requireModel(client) }
-                    try Task.checkCancellation()
-                    console?.orderOut(nil)
-                    if let previousApp {
-                        NSApp.yieldActivation(to: previousApp)
-                        previousApp.activate(options: [])
-                    }
-                    overlay.show(session: self, screen: nil)
-                    showedOverlay = true
-                    try await Task.sleep(for: .milliseconds(350))
-                    watchUserInput()
-                    try await run(request, mode: selectedMode, client: client, capture: capture, named: namedControls)
+                try Task.checkCancellation()
+                let result = try await handle(request, prior: prior, capture: capture)
+                try Task.checkCancellation()
+                if let result {
+                    say(result, hold: followUp != nil)
                 }
             } catch {
-                if Task.isCancelled {
-                    phase = .stopped
-                    message = "You’re back in control."
-                } else {
-                    phase = .failed
+                if !Task.isCancelled {
                     if let error = error as? URLError, [.cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
-                        message = SkydiveError.runtimeOffline.localizedDescription
                         runtime = .offline
+                        say(SkydiveError.runtimeOffline.localizedDescription)
                     } else {
-                        message = error is DecodingError ? SkydiveError.invalidDecision.localizedDescription : error.localizedDescription
+                        if error is CancellationError { say("Skipped.") }
+                        else { say(error is DecodingError ? SkydiveError.invalidDecision.localizedDescription : error.localizedDescription) }
                     }
-                    add("exclamationmark.circle", "Run ended", message)
-                    if !showedOverlay { draft = request }
                 }
             }
             removeMonitor()
             overlay.clearCursor()
+            overlay.hideLaunchTile()
             await capture.stop()
             work = nil
+            operation = nil
+            if let next = pendingRequest {
+                pendingRequest = nil
+                followUp = nil
+                receive(next)
+            }
         }
+    }
+
+    private func handle(_ input: String, prior: FollowUp?, capture: DesktopCapture) async throws -> String? {
+        refreshPermissions()
+        let client = engine
+        var request = input
+        var selectedMode = mode
+        switch prior {
+        case .model(let task, let question, let previousMode):
+            selectedMode = mode == .guide ? .guide : previousMode
+            request = "\(task)\nYou asked: \(question)\nUser answered: \(input)"
+        case .mail(var mail) where mode == .control:
+            mail.addAnswer(input)
+            return try await compose(&mail)
+        default:
+            let input = SpokenIntent.instruction(input)
+            request = input
+            let clean = SpokenIntent.clean(input)
+            if ["hi", "hello", "hey skydive", "can you hear me", "hear me", "are you there", "hey", "hi skydive", "hello skydive"].contains(clean) {
+                return "Yes, I can hear you."
+            }
+            if ["clear that", "clear the screen", "clear the note", "clear the pointer"].contains(clean) { return nil }
+            if mode == .control {
+                if let calculation = CalculatorRequest(input) {
+                    return try await calculate(calculation)
+                }
+                if let site = SpokenIntent.webAddress(input) {
+                    return try await visit(site.url, browser: site.browser)
+                }
+                if let name = SpokenIntent.appName(input), let url = DesktopInput.installedApp(name) {
+                    try await openVisibly(url)
+                    return "Opened \(url.deletingPathExtension().lastPathComponent)."
+                }
+                if var mail = MailRequest(input) { return try await compose(&mail) }
+                if let text = SpokenIntent.literalText(input) {
+                    try await typeInFocusedField(text)
+                    return "Done."
+                }
+            }
+            if SpokenIntent.isQuestion(input) || (!conversation.isEmpty && SpokenIntent.clean(input).hasPrefix("and ")) {
+                if !SpokenIntent.refersToScreen(input) {
+                    try await requireModel(client)
+                    let answer = try await client.answer(input, context: conversation)
+                    try Task.checkCancellation()
+                    conversation.append("User: " + String(input.prefix(300)))
+                    conversation.append("Assistant: " + String(answer.prefix(200)))
+                    conversation = Array(conversation.suffix(4))
+                    return answer
+                }
+                selectedMode = .guide
+            }
+        }
+        let named = NamedControl.plan(request, mode: selectedMode)
+        if named == nil { try await requireModel(client) }
+        guard screenAllowed else { throw SkydiveError.screenPermission }
+        guard selectedMode == .guide || controlAllowed else { throw SkydiveError.accessibilityPermission }
+        watchUserInput()
+        return try await run(request, mode: selectedMode, client: client, capture: capture, named: named)
+    }
+
+    private func compose(_ mail: inout MailRequest) async throws -> String {
+        if let name = mail.recipient, !name.isEmpty, mail.draft == nil {
+            guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+            guard let draft = try await prepareDraft(to: name) else { return "I left the draft open." }
+            mail.draft = draft
+        }
+        if let question = mail.question {
+            try Task.checkCancellation()
+            followUp = .mail(mail)
+            return question
+        }
+        guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+        return try await finishDraft(mail)
     }
 
     private func requireModel(_ client: Ollama) async throws {
@@ -290,7 +333,7 @@ final class Session {
     }
 
     private func run(_ request: String, mode: SessionMode, client: Ollama,
-                     capture: DesktopCapture, named: [NamedControl]?) async throws {
+                     capture: DesktopCapture, named: [NamedControl]?) async throws -> String {
         var history: [String] = []
         var previousDecision: String?
         var repeats = 0
@@ -303,9 +346,7 @@ final class Session {
             }
             let pid = front.processIdentifier
             let name = front.localizedName ?? "Current app"
-            appName = name
-            phase = .reading
-            message = "Reading \(name) · step \(step)"
+            operation = .thinking
             let frame = try await capture.frame(near: frontWindowCenter(pid))
             overlay.move(to: frame.displayID)
             let snapshot = await DesktopAccess.snapshot(pid: pid, bounds: frame.bounds)
@@ -339,12 +380,11 @@ final class Session {
             }
             try Task.checkCancellation()
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkydiveError.focusChanged }
-            if decision.action == .finish {
-                phase = .done
-                message = decision.reason
-                add("checkmark.circle", "Finished", decision.reason)
-                return
+            if decision.action == .ask {
+                followUp = .model(request: request, question: decision.reason, mode: mode)
+                return decision.reason
             }
+            if decision.action == .finish { return decision.reason }
 
             repeats = previousDecision == decision.identity ? repeats + 1 : 0
             guard repeats < (decision.action == .wait ? 3 : 2) else {
@@ -357,10 +397,7 @@ final class Session {
             let point = control?.point ?? decision.point(in: frame.bounds)
             if decision.action == .point, let point {
                 overlay.point(at: point, on: frame.displayID)
-                phase = .done
-                message = decision.reason
-                add("scope", "Pointed on screen", decision.reason)
-                return
+                return decision.reason
             }
 
             let assessment = ActionReview.assess(decision, role: control?.role, label: control?.label,
@@ -371,38 +408,32 @@ final class Session {
             case .key, .type: cursorPoint = snapshot.focused.flatMap(DesktopAccess.center)
             default: cursorPoint = nil
             }
+            operation = .acting
             if mode == .control, let cursorPoint, frame.bounds.contains(cursorPoint) {
                 try await overlay.moveCursor(to: cursorPoint, on: frame.displayID)
             }
-            if case .required(let explanation) = assessment {
+            if case .required = assessment {
                 if let point { overlay.point(at: point, on: frame.displayID) }
                 let actual = decision.action == .click
                     ? "Click \(control?.label ?? "the highlighted location") in \(name)."
                     : decision.reviewDescription
-                let approved = await ask(explanation, action: actual)
+                let approved = await ask(actual)
                 overlay.clearPointer()
                 guard approved else {
                     if Task.isCancelled { throw CancellationError() }
-                    phase = .stopped
-                    message = "Action skipped."
-                    return
+                    return "Skipped."
                 }
             }
 
             try Task.checkCancellation()
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkydiveError.focusChanged }
-            phase = .acting
-            message = decision.reason
             try await perform(decision, control: control, point: point, pid: pid, snapshot: snapshot, frame: frame)
             if cursorPoint != nil { overlay.pulseCursor() }
             let detail = control.map { "\($0.label) · \(decision.reason)" } ?? decision.reason
-            add(decision.action == .wait ? "hourglass" : "arrow.turn.down.right", decision.action.rawValue.capitalized, detail)
             history.append("\(decision.action.rawValue): \(detail)")
             if direct != nil, let named, step == named.count {
-                try await Task.sleep(for: .milliseconds(600))
-                phase = .done
-                message = named.count == 1 ? decision.reason : "Completed \(named.count) clicks in \(name)."
-                return
+                try await Task.sleep(for: .milliseconds(155))
+                return named.count == 1 ? decision.reason : "Done."
             }
             try await Task.sleep(for: decision.action == .wait ? .milliseconds(750) : .milliseconds(420))
         }
@@ -413,7 +444,9 @@ final class Session {
                          snapshot: AccessSnapshot, frame: DesktopFrame) async throws {
         switch decision.action {
         case .open:
-            try await DesktopInput.open(decision.text ?? "")
+            let name = decision.text ?? ""
+            guard let url = DesktopInput.installedApp(name) else { throw SkydiveError.appNotFound(name) }
+            try await openVisibly(url)
         case .wait:
             return
         case .type, .key:
@@ -451,12 +484,12 @@ final class Session {
                    AXUIElementPerformAction(control.element, kAXPressAction as CFString) == .success { return }
                 try DesktopInput.click(point, pid: pid)
             }
-        case .point, .finish:
+        case .point, .ask, .finish:
             break
         }
     }
 
-    private func frontWindowCenter(_ pid: pid_t) -> CGPoint {
+    func frontWindowCenter(_ pid: pid_t) -> CGPoint {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                  kCGNullWindowID) as? [[String: Any]]
         if let window = windows?.first(where: {
@@ -469,13 +502,12 @@ final class Session {
         return CGEvent(source: nil)?.location ?? .zero
     }
 
-    private func ask(_ reason: String, action: String) async -> Bool {
+    func ask(_ action: String) async -> Bool {
         guard !Task.isCancelled else { return false }
         return await withCheckedContinuation { continuation in
             response = continuation
-            review = Review(explanation: reason, action: action)
-            phase = .review
-            message = reason
+            review = Review(action: action)
+            operation = .review
         }
     }
 
@@ -483,32 +515,47 @@ final class Session {
         guard let response else { return }
         self.response = nil
         review = nil
-        phase = allow ? .acting : .stopped
+        operation = .acting
         response.resume(returning: allow)
     }
 
     func stop() {
-        if phase == .listening { stopVoice() }
-        guard let work, phase.isWorking else { return }
-        work.cancel()
+        voice.stop()
+        cancelWork()
+        conversation.removeAll()
+    }
+
+    private func cancelWork() {
+        followUp = nil
+        pendingRequest = nil
+        work?.cancel()
         approve(false)
         removeMonitor()
-        overlay.clearPointer()
+        clearNote()
         overlay.clearCursor()
-        phase = .stopped
-        message = "You’re back in control."
+        overlay.hideLaunchTile()
+    }
+
+    func beginActing() {
+        operation = .acting
+        watchUserInput()
     }
 
     private func watchUserInput() {
         removeMonitor()
+        var anchor = NSEvent.mouseLocation
         activityMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
         ) { [weak self] event in
             guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != DesktopInput.marker else { return }
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if self.phase == .review && event.type == .mouseMoved { return }
-                self.stop()
+                if event.type == .mouseMoved {
+                    let location = NSEvent.mouseLocation
+                    if self.phase == .review { anchor = location; return }
+                    guard hypot(location.x - anchor.x, location.y - anchor.y) > 5 else { return }
+                }
+                self.cancelWork()
             }
         }
     }
@@ -518,13 +565,4 @@ final class Session {
         activityMonitor = nil
     }
 
-    private func add(_ icon: String, _ title: String, _ detail: String) {
-        entries.append(Entry(icon: icon, title: title, detail: detail))
-    }
-
-    static func exactAppName(_ request: String) -> String? {
-        let known = ["Calculator", "Finder", "TextEdit", "Notes", "Safari", "Preview", "System Settings", "Calendar"]
-        let clean = request.trimmingCharacters(in: .whitespacesAndNewlines)
-        return known.first { clean.caseInsensitiveCompare("Open " + $0) == .orderedSame }
-    }
 }

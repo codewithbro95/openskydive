@@ -11,6 +11,9 @@ final class ModelSmokeTests: XCTestCase {
         let client = Ollama(port: port, model: Ollama.defaultModel)
         let installed = try await client.isInstalled()
         XCTAssertTrue(installed)
+        let response = try await client.answer("What is the capital of Portugal?", context: [])
+        XCTAssertTrue(response.localizedCaseInsensitiveContains("Lisbon"), response)
+        XCTAssertLessThan(response.count, 145)
         let image = try fixture()
         let clock = ContinuousClock()
         let start = clock.now

@@ -11,24 +11,27 @@ final class DesktopOverlay {
     private var cursorDisplay: CGDirectDisplayID?
     private var pulse = false
     private var displayID: CGDirectDisplayID?
-    private var resize: NSObjectProtocol?
+    private var notePanel: NSPanel?
+    private var launchPanel: NSPanel?
 
     func show(session: Session, screen: NSScreen?) {
         if panel == nil {
-            let panel = makePanel()
-            let host = NSHostingView(rootView: OverlayView(session: session).preferredColorScheme(.dark))
-            host.sizingOptions = [.intrinsicContentSize]
-            panel.contentView = host
-            self.panel = panel
-            resize = NotificationCenter.default.addObserver(
-                forName: NSView.frameDidChangeNotification, object: host, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.place() }
-            }
+            panel = host(VoiceHUD(session: session).preferredColorScheme(.dark))
+            notePanel = host(ScreenNote(session: session).preferredColorScheme(.dark))
         }
-        displayID = screen?.displayID
+        if let screen { displayID = screen.displayID }
         place()
         panel?.orderFrontRegardless()
+        updateNote(session)
+    }
+
+    func updateNote(_ session: Session) {
+        notePanel?.ignoresMouseEvents = session.review == nil
+        if session.note != nil || session.review != nil {
+            notePanel?.orderFrontRegardless()
+        } else {
+            notePanel?.orderOut(nil)
+        }
     }
 
     func move(to id: CGDirectDisplayID) {
@@ -36,8 +39,29 @@ final class DesktopOverlay {
         place()
     }
 
-    func hide() {
-        panel?.orderOut(nil)
+    func showLaunchTile(icon: NSImage, name: String, on screen: NSScreen) -> CGPoint {
+        hideLaunchTile()
+        let launch = host(AppLaunchTile(icon: icon, name: name).preferredColorScheme(.dark))
+        launch.ignoresMouseEvents = true
+        let available = screen.visibleFrame
+        let origin = CGPoint(x: available.midX - 93.5, y: available.minY + 27)
+        launch.setFrame(CGRect(origin: origin, size: CGSize(width: 187, height: 52)), display: true)
+        launch.orderFrontRegardless()
+        launchPanel = launch
+        let quartz = CGDisplayBounds(screen.displayID)
+        return CGPoint(x: origin.x + 30 - screen.frame.minX + quartz.minX,
+                       y: screen.frame.maxY - origin.y - 26 + quartz.minY)
+    }
+
+    func hideLaunchTile() {
+        launchPanel?.orderOut(nil)
+        launchPanel = nil
+    }
+
+    private func host<V: View>(_ rootView: V) -> NSPanel {
+        let result = makePanel()
+        result.contentView = FirstClickHostingView(rootView: rootView)
+        return result
     }
 
     func clearPointer() {
@@ -72,6 +96,7 @@ final class DesktopOverlay {
         let offsetX = target.x - 70 > screen.frame.minX ? -70.0 : 70.0
         let offsetY = target.y + 38 < screen.frame.maxY ? 38.0 : -38.0
         let start = (cursorDisplay == id ? cursorLocation : nil)
+            ?? panel.map { CGPoint(x: $0.frame.midX + 34, y: $0.frame.minY + 18) }
             ?? CGPoint(x: target.x + offsetX, y: target.y + offsetY)
         pulse = false
 
@@ -91,17 +116,18 @@ final class DesktopOverlay {
         cursor.orderFrontRegardless()
 
         let distance = hypot(target.x - start.x, target.y - start.y)
-        let frames = min(27, max(9, Int(distance / 20)))
+        let frames = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : min(23, max(7, Int(distance / 23)))
         for frame in 1...frames {
             try Task.checkCancellation()
             let t = Double(frame) / Double(frames)
             let eased = t * t * (3 - 2 * t)
-            let position = CGPoint(x: start.x + (target.x - start.x) * eased,
-                                   y: start.y + (target.y - start.y) * eased)
+            let dx = target.x - start.x
+            let dy = target.y - start.y
+            let bend = min(0.09, 42 / max(distance, 1)) * (4 * eased * (1 - eased))
+            let position = CGPoint(x: start.x + dx * eased - dy * bend,
+                                   y: start.y + dy * eased + dx * bend)
             placeCursor(at: position, panel: cursor)
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                try await Task.sleep(for: .milliseconds(13))
-            }
+            if frames > 1 { try await Task.sleep(for: .milliseconds(12)) }
         }
         cursorLocation = target
     }
@@ -121,18 +147,15 @@ final class DesktopOverlay {
     }
 
     private func placeCursor(at point: CGPoint, panel: NSPanel) {
-        panel.setFrame(CGRect(x: point.x - 15, y: point.y - 44, width: 111, height: 60), display: true)
+        panel.setFrame(CGRect(x: point.x - 13, y: point.y - 25, width: 36, height: 38), display: true)
     }
 
     private func place() {
-        guard let panel, let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) ?? NSScreen.main,
-              let content = panel.contentView else { return }
+        guard let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) ?? NSScreen.main else { return }
         let bounds = screen.visibleFrame
-        let size = content.fittingSize
-        guard size.width > 0, size.height > 0 else { return }
-        let frame = CGRect(x: bounds.minX + 16, y: bounds.maxY - size.height - 14,
-                           width: size.width, height: size.height)
-        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        panel?.setFrame(CGRect(x: bounds.midX - 89, y: bounds.maxY - 103, width: 178, height: 92), display: true)
+        let inset = min(102, max(18, bounds.width * 0.065))
+        notePanel?.setFrame(CGRect(x: bounds.minX + inset, y: bounds.maxY - 332, width: 402, height: 200), display: true)
     }
 
     private func makePanel() -> NSPanel {
@@ -140,7 +163,7 @@ final class DesktopOverlay {
                             backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.level = .floating
+        panel.level = .statusBar
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
@@ -148,82 +171,38 @@ final class DesktopOverlay {
     }
 }
 
-private struct OverlayView: View {
-    let session: Session
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 9) {
-                FlightMark().frame(width: 27, height: 27).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(session.phase.rawValue).font(.system(size: 12, weight: .semibold))
-                    Text(session.review == nil ? session.message : session.appName)
-                        .font(.system(size: 11)).lineLimit(2)
-                }
-                Spacer(minLength: 4)
-                Button {
-                    if session.console == nil { openWindow(id: "console") }
-                    session.showConsole()
-                } label: { Image(systemName: "macwindow").frame(minWidth: 17) }
-                .flightButton()
-                .accessibilityLabel("Open console")
-                if session.phase.isWorking {
-                    Button("Stop") { session.stop() }.flightButton()
-                } else {
-                    Button {
-                        session.dismissOverlay()
-                    } label: { Image(systemName: "xmark").frame(minWidth: 16) }
-                    .flightButton().accessibilityLabel("Dismiss overlay")
-                }
-            }
-            if let review = session.review {
-                Divider()
-                Text(review.action).font(.system(size: 12, weight: .medium))
-                    .lineLimit(7)
-                Text(review.explanation).font(.caption).foregroundStyle(FlightColors.quiet)
-                GlassControls {
-                    Button("Skip") { session.approve(false) }.flightButton()
-                    Button("Allow once") { session.approve(true) }.flightProminent()
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: 333)
-        .fixedSize(horizontal: false, vertical: true)
-        .foregroundStyle(FlightColors.text)
-        .background(FlightColors.base.opacity(0.94), in: .rect(cornerRadius: 19))
-        .flightGlass()
-        .padding(6)
-    }
+private final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
-
 
 private struct AgentCursor: View {
     let pressed: Bool
+    @State private var released = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             Circle()
-                .strokeBorder(FlightColors.aqua.opacity(pressed ? 1 : 0), lineWidth: 2.5)
-                .frame(width: 29, height: 29)
-                .offset(x: 0.5, y: 1.5)
+                .fill(FlightColors.aqua.opacity(pressed ? 0.24 : 0))
+                .overlay { Circle().strokeBorder(FlightColors.aqua.opacity(pressed ? 1 : 0), lineWidth: 1.7) }
+                .frame(width: 25, height: 25)
+                .scaleEffect(pressed && !released && !reduceMotion ? 0.55 : 1)
+                .opacity(released ? 0 : 1)
             PointerShape()
-                .fill(FlightColors.aqua)
-                .overlay { PointerShape().stroke(Color(red: 0.04, green: 0.16, blue: 0.15), lineWidth: 1.6) }
-                .shadow(color: .black.opacity(0.55), radius: 3, x: 0, y: 1)
-                .frame(width: 22, height: 27)
-                .offset(x: 15, y: 16)
-            Text("Skydive")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(FlightColors.aqua)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(FlightColors.base, in: .capsule)
-                .overlay { Capsule().strokeBorder(FlightColors.aqua.opacity(0.45)) }
-                .offset(x: 37, y: 31)
+                .fill(Color(red: 0.029, green: 0.10, blue: 0.12))
+                .overlay { PointerShape().stroke(Color(red: 0.81, green: 1, blue: 0.95), lineWidth: 1.55) }
+                .shadow(color: .black.opacity(0.45), radius: 1.7, x: 0, y: 1)
+                .frame(width: 14, height: 17)
+                .scaleEffect(pressed && !released && !reduceMotion ? 0.85 : 1, anchor: .topLeading)
+                .offset(x: 13, y: 13)
         }
-        .frame(width: 111, height: 60, alignment: .topLeading)
+        .frame(width: 36, height: 38, alignment: .topLeading)
+        .task(id: pressed) {
+            released = false
+            guard pressed else { return }
+            do { try await Task.sleep(for: .milliseconds(38)) } catch { return }
+            withAnimation(.easeOut(duration: 0.14)) { released = true }
+        }
         .accessibilityHidden(true)
     }
 }
@@ -231,8 +210,11 @@ private struct AgentCursor: View {
 private struct PointerShape: Shape {
     func path(in rect: CGRect) -> Path {
         Path { path in
-            path.move(to: .zero)
-            path.addLine(to: CGPoint(x: rect.width, y: rect.height * 0.57))
+            path.move(to: CGPoint(x: 0.5, y: 2))
+            path.addQuadCurve(to: CGPoint(x: 2.5, y: 0.7), control: CGPoint(x: 0, y: -0.5))
+            path.addLine(to: CGPoint(x: rect.width - 0.5, y: rect.height * 0.45))
+            path.addQuadCurve(to: CGPoint(x: rect.width - 1, y: rect.height * 0.61),
+                              control: CGPoint(x: rect.width + 2, y: rect.height * 0.58))
             path.addLine(to: CGPoint(x: rect.width * 0.56, y: rect.height * 0.62))
             path.addLine(to: CGPoint(x: rect.width * 0.30, y: rect.height))
             path.closeSubpath()

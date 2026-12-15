@@ -9,6 +9,11 @@ struct Ollama {
             name.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9_./:-]*$"#, options: .regularExpression) != nil
     }
 
+    private struct Reply: Decodable {
+        struct Message: Decodable { let content: String }
+        let message: Message
+    }
+
     let port: Int
     let model: String
 
@@ -66,7 +71,7 @@ struct Ollama {
     func decide(
         task: String, mode: SessionMode, app: String, controls: String, history: [String], image: Data
     ) async throws -> Decision {
-        let actions = mode == .guide ? ["point", "finish", "wait"] : Decision.Action.allCases.map(\.rawValue)
+        let actions = mode == .guide ? ["point", "finish", "wait", "ask"] : Decision.Action.allCases.map(\.rawValue)
         let schema: [String: Any] = [
             "type": "object",
             "required": ["action", "target", "x", "y", "text", "reason"],
@@ -94,7 +99,10 @@ struct Ollama {
         type inserts literal text into the currently focused field. key takes one allowed key in text:
         tab, escape, return, space, up, down, left, right, cmd+a, cmd+n, cmd+s, cmd+f, cmd+z, ctrl+tab, delete.
         scroll takes direction in text and x/y at the scroll area. wait is for visible loading only.
+        Use ask with a short question in reason whenever details like a recipient or message are missing.
+        Never guess a recipient. After a reply, continue the pending task using the answer.
         Use finish with a short answer or verified outcome when done, or report what you couldn't do.
+        Keep reason under 16 words. Speak directly to the user.
         \(instructions)
         """
         let observation = """
@@ -119,15 +127,32 @@ struct Ollama {
         ]
         let (data, response) = try await Self.session.data(for: request("chat", json: payload))
         try check(response, data: data)
-        struct Reply: Decodable {
-            struct Message: Decodable { let content: String }
-            let message: Message
-        }
         let reply = try JSONDecoder().decode(Reply.self, from: data)
         var decision = try JSONDecoder().decode(Decision.self, from: Data(reply.message.content.utf8))
         if decision.target == 0 { decision.target = nil }
+        if decision.action != .click && decision.action != .point { decision.target = nil }
         try decision.validate(in: mode)
         return decision
+    }
+
+    func answer(_ question: String, context: [String]) async throws -> String {
+        let prompt = """
+        Respond in one plain, natural sentence, at most 18 words. Do not describe actions you haven't taken.
+        If details are missing, ask one short question. Prior conversation is context only.
+        """
+        let data = try await Self.session.data(for: request("chat", json: [
+            "model": model, "stream": false, "think": false, "keep_alive": "2m",
+            "options": ["temperature": 0.2, "num_predict": 85, "num_ctx": 2048],
+            "messages": [
+                ["role": "system", "content": prompt],
+                ["role": "user", "content": (context.suffix(4) + ["Question: " + question]).joined(separator: "\n")]
+            ]
+        ]))
+        try check(data.1, data: data.0)
+        let answer = try JSONDecoder().decode(Reply.self, from: data.0).message.content
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty else { throw SkydiveError.invalidDecision }
+        return answer
     }
 
     func pull(progress: @MainActor (String) -> Void) async throws {

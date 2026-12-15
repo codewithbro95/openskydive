@@ -160,9 +160,89 @@ struct AccessSnapshot: @unchecked Sendable {
 }
 
 enum DesktopAccess {
-    static func snapshot(pid: pid_t, bounds: CGRect) async -> AccessSnapshot {
+    struct DockTarget: @unchecked Sendable {
+        let element: AXUIElement
+        let point: CGPoint
+    }
+
+    static func dockTarget(pid: pid_t, appURL: URL, names: [String], displays: [CGRect]) async -> DockTarget? {
+        guard AXIsProcessTrusted() else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            let dock = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(dock, 0.12)
+            var stack = [dock]
+            var inspected = 0
+            let deadline = ContinuousClock.now.advanced(by: .milliseconds(210))
+            while let element = stack.popLast(), inspected < 130, ContinuousClock.now < deadline {
+                inspected += 1
+                let role = string(element, kAXRoleAttribute)
+                if role == "AXDockItem" {
+                    let url = attribute(element, kAXURLAttribute) as? URL
+                    let title = string(element, kAXTitleAttribute) ?? ""
+                    let sameApp = url?.standardizedFileURL == appURL.standardizedFileURL
+                    let sameName = names.contains { title.caseInsensitiveCompare($0) == .orderedSame }
+                    if (sameApp || sameName), let point = center(element),
+                       displays.contains(where: { $0.insetBy(dx: 4, dy: 4).contains(point) }) {
+                        var hit: AXUIElement?
+                        let system = AXUIElementCreateSystemWide()
+                        AXUIElementSetMessagingTimeout(system, 0.12)
+                        var owner: pid_t = 0
+                        if AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+                           let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid {
+                            return DockTarget(element: element, point: point)
+                        }
+                    }
+                }
+                stack.append(contentsOf: children(element).reversed())
+            }
+            return nil
+        }.value
+    }
+
+    static func calculatorResult(from snapshot: AccessSnapshot) -> String? {
+        // Only read the current display. History rows can also contain numbers.
+        for control in snapshot.controls {
+            if control.role == "AXScrollArea", let value = string(control.element, kAXIdentifierAttribute),
+               let range = value.range(of: "StandardInputView;value:"),
+               let display = calculatorNumber(String(value[range.upperBound...])) { return display }
+            if control.role == "AXStaticText", control.label.caseInsensitiveCompare("Edit field") == .orderedSame,
+               let value = string(control.element, kAXValueAttribute),
+               let display = calculatorNumber(value) { return display }
+        }
+        let values = snapshot.controls.filter { $0.role == "AXStaticText" }
+            .compactMap { string($0.element, kAXValueAttribute).flatMap(calculatorNumber) }
+        return values.count == 1 ? values.first : nil
+    }
+
+    static func calculatorNumber(_ text: String) -> String? {
+        let value = (text.components(separatedBy: "=").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value.count <= 90, value.range(of: #"^[−+-]?(?:\d[\d.,\s]*)(?:[Ee][+−-]?\d+)?$"#,
+                                             options: .regularExpression) != nil else { return nil }
+        return value
+    }
+
+    static func window(_ pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        return attribute(app, kAXFocusedWindowAttribute).flatMap(asElement)
+            ?? attribute(app, kAXMainWindowAttribute).flatMap(asElement)
+    }
+
+    static func isGmailWindow(_ window: AXUIElement) -> Bool {
+        guard let document = string(window, kAXDocumentAttribute),
+              let url = URL(string: document) else { return false }
+        return url.scheme == "https" && url.host == "mail.google.com"
+    }
+
+    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+        var result: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 75, &result) == .success else { return [] }
+        return result as? [AXUIElement] ?? []
+    }
+
+    static func snapshot(pid: pid_t, bounds: CGRect, composing: Bool = false) async -> AccessSnapshot {
         guard AXIsProcessTrusted() else { return .empty }
-        let task = Task.detached(priority: .userInitiated) { read(pid: pid, bounds: bounds) }
+        let task = Task.detached(priority: .userInitiated) { read(pid: pid, bounds: bounds, composing: composing) }
         return await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -182,8 +262,10 @@ enum DesktopAccess {
     }
 
     static func label(_ element: AXUIElement) -> String? {
-        [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute]
-            .lazy.compactMap { string(element, $0) }.first { !$0.isEmpty }
+        if let value = [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXHelpAttribute]
+            .lazy.compactMap({ string(element, $0) }).first(where: { !$0.isEmpty }) { return value }
+        guard let label = attribute(element, kAXTitleUIElementAttribute).flatMap(asElement) else { return nil }
+        return string(label, kAXValueAttribute) ?? string(label, kAXTitleAttribute)
     }
 
     static func string(_ element: AXUIElement, _ name: String) -> String? {
@@ -214,36 +296,31 @@ enum DesktopAccess {
         return (value as! AXUIElement)
     }
 
-    private static func read(pid: pid_t, bounds: CGRect) -> AccessSnapshot {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.10)
+    private static func read(pid: pid_t, bounds: CGRect, composing: Bool) -> AccessSnapshot {
         let focus = focus(pid)
-        guard let window = attribute(app, kAXFocusedWindowAttribute).flatMap(asElement)
-            ?? attribute(app, kAXMainWindowAttribute).flatMap(asElement) else { return focus }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
-        let roles = Set(["AXButton", "AXPopUpButton", "AXTextField", "AXTextArea", "AXCheckBox",
+        guard let window = window(pid) else { return focus }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(composing ? 480 : 250))
+        let roles = composing ? Set(["AXButton", "AXTextField", "AXTextArea", "AXComboBox", "AXWebArea"]) : Set(["AXButton", "AXPopUpButton", "AXTextField", "AXTextArea", "AXCheckBox",
                          "AXRadioButton", "AXLink", "AXTab", "AXMenuButton", "AXComboBox",
-                         "AXSlider", "AXStaticText", "AXMenuItem", "AXRow"])
+                         "AXSlider", "AXStaticText", "AXMenuItem", "AXRow", "AXScrollArea"])
         var controls = [AccessControl]()
         var queue = [window]
         var cursor = 0
 
-        while cursor < queue.count, controls.count < 55, cursor < 440,
+        let limit = composing ? 950 : 440
+        while cursor < queue.count, controls.count < (composing ? 110 : 55), cursor < limit,
               ContinuousClock.now < deadline, !Task.isCancelled {
             let item = queue[cursor]
             cursor += 1
             if let role = string(item, kAXRoleAttribute), roles.contains(role),
-               let label = label(item) ?? (role == "AXStaticText" ? string(item, kAXValueAttribute) : nil),
+               let label = label(item) ?? (role == "AXStaticText" ? string(item, kAXValueAttribute) : nil)
+                    ?? (role == "AXScrollArea" && string(item, kAXIdentifierAttribute)?.hasPrefix("StandardInputView") == true
+                        ? "Calculator display" : nil),
                !label.isEmpty, let point = center(item), bounds.contains(point) {
                 let cleaned = String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
                 controls.append(AccessControl(id: controls.count + 1, element: item, role: role, label: cleaned, point: point))
             }
-            var children: CFArray?
-            if queue.count < 500,
-               AXUIElementCopyAttributeValues(item, kAXChildrenAttribute as CFString, 0, 75, &children) == .success,
-               let children = children as? [AXUIElement] {
-                queue.append(contentsOf: children)
-            }
+            if queue.count < limit + 60 { queue.append(contentsOf: children(item)) }
         }
         return AccessSnapshot(controls: controls, focused: focus.focused, focusedRole: focus.focusedRole, focusedLabel: focus.focusedLabel)
     }
@@ -253,29 +330,39 @@ enum DesktopAccess {
 enum DesktopInput {
     static let marker: Int64 = 0x4F534B59
 
-    static func open(_ name: String) async throws {
-        try Task.checkCancellation()
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lookup = trimmed.lowercased()
+    static func installedApp(_ name: String) -> URL? {
+        let lookup = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let coreApps = [
             "calculator": "com.apple.calculator", "finder": "com.apple.finder", "textedit": "com.apple.TextEdit",
             "notes": "com.apple.Notes", "safari": "com.apple.Safari", "preview": "com.apple.Preview",
-            "system settings": "com.apple.systempreferences", "calendar": "com.apple.iCal"
+            "system settings": "com.apple.systempreferences", "calendar": "com.apple.iCal",
+            "google chrome": "com.google.Chrome", "mail": "com.apple.mail"
         ]
         let workspace = NSWorkspace.shared
+        if let id = coreApps[lookup], let url = workspace.urlForApplication(withBundleIdentifier: id) { return url }
         let directories = ["/Applications", "/Applications/Utilities", "/System/Applications",
                            "/System/Applications/Utilities",
                            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-        let candidates = directories.flatMap {
-            (try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: $0),
-                                                          includingPropertiesForKeys: nil)) ?? []
+        for directory in directories {
+            let candidates = (try? FileManager.default.contentsOfDirectory(
+                at: URL(fileURLWithPath: directory), includingPropertiesForKeys: nil)) ?? []
+            if let url = candidates.first(where: {
+                $0.pathExtension == "app" && $0.deletingPathExtension().lastPathComponent.lowercased() == lookup
+            }) { return url }
         }
-        let url = coreApps[lookup].flatMap(workspace.urlForApplication(withBundleIdentifier:))
-            ?? candidates.first { $0.pathExtension == "app" && $0.deletingPathExtension().lastPathComponent.lowercased() == lookup }
-        guard let url else { throw SkydiveError.appNotFound(trimmed) }
+        return nil
+    }
+
+    static func open(_ name: String) async throws {
+        guard let url = installedApp(name) else { throw SkydiveError.appNotFound(name) }
+        try await launch(url)
+    }
+
+    static func launch(_ url: URL) async throws {
+        try Task.checkCancellation()
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
-        _ = try await workspace.openApplication(at: url, configuration: config)
+        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
     }
 
     static func click(_ point: CGPoint, pid: pid_t) throws {

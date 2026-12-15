@@ -5,15 +5,43 @@ struct SetupView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        @Bindable var voice = session.voice
         VStack(alignment: .leading, spacing: 19) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Set up Open Skydive").font(.title2.weight(.semibold))
+                    Text("Open Skydive Settings").font(.title2.weight(.semibold))
                     Text("Connect a local model and choose what the app can access.")
                         .font(.subheadline).foregroundStyle(FlightColors.quiet)
                 }
                 Spacer()
                 Button("Done") { dismiss() }.flightProminent().keyboardShortcut(.defaultAction)
+            }
+            GroupBox("Voice and control") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle("Start listening when Open Skydive launches", isOn: $session.listenAtLaunch)
+                    Picker("Speech language", selection: $voice.localeID) {
+                        Text("English (US)").tag("en-US")
+                        Text("English (UK)").tag("en-GB")
+                        Text("System language").tag("system")
+                    }
+                    Picker("Desktop access", selection: $session.mode) {
+                        ForEach(SessionMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                    }
+                    .pickerStyle(.segmented)
+                    HStack {
+                        Text(session.mode == .control ? "Say “stop” to interrupt a task." : "Guide answers questions and points to controls.")
+                            .font(.caption).foregroundStyle(FlightColors.quiet)
+                        Spacer()
+                        if session.mode == .control {
+                            Button("Try 5 × 3 in Calculator") {
+                                dismiss()
+                                session.receive("Can you calculate what is five times three?")
+                            }
+                            .flightButton()
+                            .disabled(session.phase.isWorking)
+                        }
+                    }
+                }.padding(8)
             }
             GroupBox("Local model") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -55,10 +83,14 @@ struct SetupView: View {
                         Image(systemName: "mic").frame(width: 20)
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Microphone and Speech Recognition").font(.subheadline.weight(.medium))
-                            Text("macOS asks the first time you dictate. Recognition stays on-device.")
+                            Text(session.voicePermissions ? "Allowed · Recognition stays on this Mac." : "Allow both permissions in Privacy & Security.")
                                 .font(.caption).foregroundStyle(FlightColors.quiet)
                         }
                         Spacer()
+                        if !session.voicePermissions {
+                            Button("Microphone") { session.openPrivacy("Privacy_Microphone") }.flightButton()
+                            Button("Speech") { session.openPrivacy("Privacy_SpeechRecognition") }.flightButton()
+                        }
                     }
                 }
                 .padding(8)
@@ -71,6 +103,7 @@ struct SetupView: View {
         .background(FlightColors.base)
         .foregroundStyle(FlightColors.text)
         .task {
+            await session.checkRuntime()
             while !Task.isCancelled {
                 session.refreshPermissions()
                 try? await Task.sleep(for: .seconds(1))

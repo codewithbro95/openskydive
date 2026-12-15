@@ -36,9 +36,9 @@ final class DecisionTests: XCTestCase {
 
     @MainActor
     func testDirectLaunchOnlyMatchesAnExplicitKnownApp() {
-        XCTAssertEqual(Session.exactAppName("open calculator"), "Calculator")
-        XCTAssertNil(Session.exactAppName("Open Calculator and multiply 9 by 3"))
-        XCTAssertNil(Session.exactAppName("Open /tmp/untrusted.app"))
+        XCTAssertEqual(SpokenIntent.appName("open calculator"), "Calculator")
+        XCTAssertNil(SpokenIntent.appName("Open Calculator and multiply 9 by 3"))
+        XCTAssertNil(SpokenIntent.appName("Open /tmp/untrusted.app"))
     }
 
     func testNamedControlSequenceUsesDistinctLabelsInOrder() throws {

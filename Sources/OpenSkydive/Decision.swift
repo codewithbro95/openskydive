@@ -10,7 +10,7 @@ enum SessionMode: String, CaseIterable, Identifiable {
 
 struct Decision: Codable, Equatable {
     enum Action: String, Codable, CaseIterable {
-        case click, point, type, key, scroll, open, wait, finish
+        case click, point, type, key, scroll, open, wait, ask, finish
     }
 
     let action: Action
@@ -23,7 +23,7 @@ struct Decision: Codable, Equatable {
     func validate(in mode: SessionMode) throws {
         guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               reason.count <= 400 else { throw SkydiveError.invalidDecision }
-        if mode == .guide, ![.point, .finish, .wait].contains(action) {
+        if mode == .guide, ![.point, .finish, .ask, .wait].contains(action) {
             throw SkydiveError.guideOnly
         }
         switch action {
@@ -50,7 +50,7 @@ struct Decision: Codable, Equatable {
                   let x, let y, (0...1000).contains(x), (0...1000).contains(y) else {
                 throw SkydiveError.invalidDecision
             }
-        case .wait, .finish:
+        case .wait, .ask, .finish:
             break
         }
     }
@@ -74,7 +74,7 @@ struct Decision: Codable, Equatable {
         case .type: "Type “\(text ?? "")” into the current field."
         case .key: "Press \(text ?? "") in the current app."
         case .open: "Open \(text ?? "the app")."
-        case .scroll, .click, .point, .wait, .finish: reason
+        case .scroll, .click, .point, .wait, .ask, .finish: reason
         }
     }
 }
@@ -149,7 +149,7 @@ enum ActionReview: Equatable {
         case .key:
             return sensitiveApp || decision.text.flatMap { DesktopKey(rawValue: $0.lowercased()) }?.needsReview != false
                 ? .required("This key press can trigger an app action.") : .none
-        case .point, .scroll, .wait, .finish:
+        case .point, .scroll, .wait, .ask, .finish:
             return .none
         }
     }
@@ -162,17 +162,17 @@ enum SkydiveError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .screenPermission: "Allow Screen Recording in Setup to share the desktop."
-        case .accessibilityPermission: "Allow Accessibility in Setup to control apps."
-        case .screenUnavailable: "The desktop feed is unavailable. Check Screen Recording in Setup."
+        case .screenPermission: "Allow Screen Recording in Settings to share the desktop."
+        case .accessibilityPermission: "Allow Accessibility in Settings to control apps."
+        case .screenUnavailable: "The desktop feed is unavailable. Check Screen Recording in Settings."
         case .focusChanged: "The frontmost app or focused control changed. Run again from the desired screen."
         case .invalidDecision: "The model returned an unsupported action."
         case .guideOnly: "Guide mode only allows explanations and on-screen pointers."
         case .targetUnavailable: "The selected control is no longer available."
         case .inputFailed: "macOS could not create the requested input."
         case .appNotFound(let app): "Couldn’t find the installed app “\(app)”."
-        case .runtimeOffline: "Start Ollama locally, then check the connection in Setup."
-        case .modelUnavailable(let name): "Install the local vision model \(name) in Setup."
+        case .runtimeOffline: "Start Ollama locally, then check the connection in Settings."
+        case .modelUnavailable(let name): "Install the local vision model \(name) in Settings."
         case .runtime(let message), .voiceUnavailable(let message): message
         }
     }

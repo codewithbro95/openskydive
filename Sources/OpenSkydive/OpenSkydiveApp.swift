@@ -3,74 +3,53 @@ import Carbon.HIToolbox
 
 @main
 struct OpenSkydiveApp: App {
-    @State private var session = Session()
-    @State private var shortcuts = DesktopShortcuts()
-    @Environment(\.openWindow) private var openWindow
+    @NSApplicationDelegateAdaptor(SkydiveDelegate.self) private var delegate
 
     var body: some Scene {
-        WindowGroup("Open Skydive", id: "console") {
-            ConsoleView(session: session)
-                .preferredColorScheme(.dark)
-                .background(WindowReader { window in
-                    session.console = window
-                    window.tabbingMode = .disallowed
-                    shortcuts.install {
-                        if session.console == nil { openWindow(id: "console") }
-                        session.showConsole()
-                    } stop: {
-                        session.stop()
-                        session.clearPointer()
-                    }
-                })
-        }
-        .defaultSize(width: 940, height: 610)
-        .windowToolbarStyle(.unifiedCompact)
-        .commands {
-            CommandGroup(replacing: .newItem) {}
-            CommandMenu("Session") {
-                Button("Stop session") { session.stop() }.keyboardShortcut(.escape, modifiers: [.command, .shift])
-                Button("Clear pointer") { session.clearPointer() }
+        MenuBarExtra("Open Skydive", systemImage: delegate.session.microphoneActive ? "waveform.circle.fill" : "location.north.circle") {
+            Button(delegate.session.voiceEnabled ? "Pause Listening" : "Start Listening") {
+                delegate.session.toggleVoice()
             }
-        }
-
-        MenuBarExtra("Open Skydive", systemImage: "location.north.circle") {
-            Button("Open Console") {
-                if session.console == nil { openWindow(id: "console") }
-                session.showConsole()
-            }
-            Button("Stop Session") { session.stop() }.disabled(!session.phase.isWorking)
-            Button("Clear Pointer") { session.clearPointer() }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            Button("Stop Task") { delegate.session.receive("cancel") }
+                .disabled(!delegate.session.phase.isWorking)
+            Button("Clear Screen Note") { delegate.session.clearNote() }
+            Divider()
+            SettingsLink { Label("Settings…", systemImage: "gearshape") }
+                .keyboardShortcut(",", modifiers: .command)
             Divider()
             Button("Quit Open Skydive") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+        }
+
+        Settings {
+            SetupView(session: delegate.session)
+                .preferredColorScheme(.dark)
+                .onAppear { NSApp.activate() }
         }
     }
 }
 
-private struct WindowReader: NSViewRepresentable {
-    let found: (NSWindow) -> Void
+@MainActor
+private final class SkydiveDelegate: NSObject, NSApplicationDelegate {
+    let session = Session()
+    private let shortcuts = DesktopShortcuts()
 
-    func makeNSView(context: Context) -> Reader {
-        Reader(found)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        shortcuts.install { [weak self] in
+            self?.session.toggleVoice()
+        } stop: { [weak self] in
+            self?.session.stop()
+        }
+        session.launch()
     }
 
-    func updateNSView(_ nsView: Reader, context: Context) {
-        nsView.found = found
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        session.showHUD()
     }
 
-    final class Reader: NSView {
-        var found: (NSWindow) -> Void
-
-        init(_ found: @escaping (NSWindow) -> Void) {
-            self.found = found
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { found(window) }
-        }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        session.showHUD()
+        return false
     }
 }
 
