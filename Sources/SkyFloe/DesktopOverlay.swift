@@ -12,16 +12,20 @@ final class DesktopOverlay {
     private var pulse = false
     private var displayID: CGDirectDisplayID?
     private var notePanel: NSPanel?
+    private var captionPanel: NSPanel?
     private var launchPanel: NSPanel?
 
     func show(session: Session, screen: NSScreen?) {
         if panel == nil {
             panel = host(VoiceHUD(session: session).preferredColorScheme(.dark))
+            captionPanel = host(LiveCaptions(voice: session.voice).preferredColorScheme(.dark))
+            captionPanel?.ignoresMouseEvents = true
             notePanel = host(ScreenNote(session: session).preferredColorScheme(.dark))
         }
         if let screen { displayID = screen.displayID }
         place()
         panel?.orderFrontRegardless()
+        captionPanel?.orderFrontRegardless()
         updateNote(session)
     }
 
@@ -154,8 +158,11 @@ final class DesktopOverlay {
         guard let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) ?? NSScreen.main else { return }
         let bounds = screen.visibleFrame
         panel?.setFrame(CGRect(x: bounds.midX - 89, y: bounds.maxY - 103, width: 178, height: 92), display: true)
+        let width = min(530, bounds.width - 24)
+        captionPanel?.setFrame(CGRect(x: bounds.midX - width / 2, y: bounds.maxY - 201,
+                                      width: width, height: 96), display: true)
         let inset = min(102, max(18, bounds.width * 0.065))
-        notePanel?.setFrame(CGRect(x: bounds.minX + inset, y: bounds.maxY - 332, width: 402, height: 200), display: true)
+        notePanel?.setFrame(CGRect(x: bounds.minX + inset, y: bounds.maxY - 397, width: 402, height: 200), display: true)
     }
 
     private func makePanel() -> NSPanel {

@@ -54,7 +54,7 @@ struct MailRequest {
 
 extension Session {
     func prepareDraft(to name: String) async throws -> MailRequest.Draft? {
-        guard !name.isEmpty, name.count <= 160 else { throw SkydiveError.invalidDecision }
+        guard !name.isEmpty, name.count <= 160 else { throw SkyFloeError.invalidDecision }
         beginActing()
         let mailID = "com.apple.mail"
         let workspace = NSWorkspace.shared
@@ -67,12 +67,12 @@ extension Session {
         }
         if !webmail, front?.bundleIdentifier != mailID {
             guard let url = workspace.urlForApplication(withBundleIdentifier: mailID) else {
-                throw SkydiveError.appNotFound("Mail")
+                throw SkyFloeError.appNotFound("Mail")
             }
             try await openVisibly(url)
             front = workspace.frontmostApplication
         }
-        guard let app = front, webmail || app.bundleIdentifier == mailID else { throw SkydiveError.focusChanged }
+        guard let app = front, webmail || app.bundleIdentifier == mailID else { throw SkyFloeError.focusChanged }
         let pid = app.processIdentifier
         try checkFront(pid)
         let previous = DesktopAccess.window(pid)
@@ -80,7 +80,7 @@ extension Session {
             let controls = await mailControls(pid)
             guard let compose = controls.first(where: { $0.label == "Compose" }),
                   let previous, DesktopAccess.isGmailWindow(previous) else {
-                throw SkydiveError.runtime("I couldn’t locate Gmail’s Compose button.")
+                throw SkyFloeError.runtime("I couldn’t locate Gmail’s Compose button.")
             }
             try await press(compose, in: pid)
         } else {
@@ -89,7 +89,7 @@ extension Session {
         let to = try await mailField(pid, labels: ["to", "to recipients", "recipients", "to addresses", "to address field"])
         guard let window = DesktopAccess.window(pid),
               webmail ? DesktopAccess.isGmailWindow(window) : !DesktopInput.sameControl(window, previous) else {
-            throw SkydiveError.focusChanged
+            throw SkyFloeError.focusChanged
         }
         try await fill(to, text: name, pid: pid)
         try await Task.sleep(for: .milliseconds(350))
@@ -99,7 +99,7 @@ extension Session {
         }
         // Confirm only a recipient suggestion in the original To field.
         guard DesktopInput.sameControl(DesktopAccess.focus(pid).focused, to.element) else {
-            throw SkydiveError.focusChanged
+            throw SkyFloeError.focusChanged
         }
         try checkFront(pid)
         try DesktopInput.key(.returnKey)
@@ -111,12 +111,12 @@ extension Session {
         try checkFront(draft.pid)
         guard DesktopInput.sameControl(DesktopAccess.window(draft.pid), draft.window),
               !draft.webmail || DesktopAccess.isGmailWindow(draft.window),
-              DesktopAccess.center(draft.body.element) != nil else { throw SkydiveError.focusChanged }
+              DesktopAccess.center(draft.body.element) != nil else { throw SkyFloeError.focusChanged }
     }
 
     func finishDraft(_ request: MailRequest) async throws -> String {
         guard let draft = request.draft, let name = request.recipient, let body = request.body,
-              !body.isEmpty, body.count <= 1500 else { throw SkydiveError.invalidDecision }
+              !body.isEmpty, body.count <= 1500 else { throw SkyFloeError.invalidDecision }
         beginActing()
         let pid = draft.pid
         try verify(draft)
@@ -133,7 +133,7 @@ extension Session {
             }
             try verify(draft)
             guard DesktopInput.sameControl(DesktopAccess.focus(pid).focused, draft.body.element) else {
-                throw SkydiveError.focusChanged
+                throw SkyFloeError.focusChanged
             }
             try await press(send, in: pid)
             return "I pressed Send."
@@ -156,15 +156,15 @@ extension Session {
             if fields.count == 1, let match = fields.first { return match }
             try await Task.sleep(for: .milliseconds(140))
         }
-        throw SkydiveError.runtime("I couldn’t locate the \(labels[0]) field. Select it and say “type” followed by the text.")
+        throw SkyFloeError.runtime("I couldn’t locate the \(labels[0]) field. Select it and say “type” followed by the text.")
     }
 
     private func fill(_ field: AccessControl, text: String, pid: pid_t) async throws {
-        guard !text.contains(where: { $0.isNewline || $0 == "\t" }) else { throw SkydiveError.invalidDecision }
+        guard !text.contains(where: { $0.isNewline || $0 == "\t" }) else { throw SkyFloeError.invalidDecision }
         try await overlay.moveCursor(to: field.point, on: display(for: field.point))
         try checkFront(pid)
         guard let current = DesktopAccess.center(field.element), hypot(current.x - field.point.x, current.y - field.point.y) < 14 else {
-            throw SkydiveError.targetUnavailable
+            throw SkyFloeError.targetUnavailable
         }
         if !DesktopInput.sameControl(DesktopAccess.focus(pid).focused, field.element) {
             if AXUIElementSetAttributeValue(field.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) != .success {
@@ -175,7 +175,7 @@ extension Session {
         try await Task.sleep(for: .milliseconds(120))
         let focus = DesktopAccess.focus(pid)
         guard !focus.isSecure, DesktopInput.sameControl(field.element, focus.focused) else {
-            throw SkydiveError.focusChanged
+            throw SkyFloeError.focusChanged
         }
         try await DesktopInput.type(text, pid: pid, focused: field.element)
     }

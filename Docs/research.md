@@ -4,7 +4,7 @@
 
 OpenAI’s macOS app takes spoken or typed requests, observes the desktop while actions run, and clicks, types, or navigates. Users can redirect it while it works, see text and annotation overlays, and stop it or take control. The original implementation passes a continuous desktop video feed and streaming audio tokens to GPT‑6.1 Terra. OpenAI also describes separate low-latency monitoring and approval components. [Product announcement](https://openai.com/index/meet-skydive/) · [Mac usage guide](https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac) · [System card appendix](https://deploymentsafety.openai.com/gpt-6-1-terra/skydive#10-1-introducing-skydive)
 
-Open Skydive keeps a local capture running during screen-dependent tasks, samples the newest frame for each decision, and transcribes the microphone independently. Native Accessibility avoids asking the model to infer pixel positions for many controls. Replacing the cloud stack with these pieces makes deployment practical on one Mac. The product’s internal training data, model stack, safety systems, and reported performance are outside the scope of this implementation.
+SkyFloe keeps a local capture running during screen-dependent tasks, samples the newest frame for each decision, and transcribes the microphone independently. Native Accessibility avoids asking the model to infer pixel positions for many controls. Replacing the cloud stack with these pieces makes deployment practical on one Mac. The product’s internal training data, model stack, safety systems, and reported performance are outside the scope of this implementation.
 
 ## Model selection
 

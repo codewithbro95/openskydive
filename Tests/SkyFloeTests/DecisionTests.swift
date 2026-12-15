@@ -1,6 +1,6 @@
 import CoreGraphics
 import XCTest
-@testable import OpenSkydive
+@testable import SkyFloe
 
 final class DecisionTests: XCTestCase {
     func testCoordinatesStayOnTheSelectedDisplay() throws {

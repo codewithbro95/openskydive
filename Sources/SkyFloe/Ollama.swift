@@ -37,7 +37,7 @@ struct Ollama {
     private func request(_ path: String, json: [String: Any]? = nil) throws -> URLRequest {
         guard (1...65535).contains(port), Self.isLocalTag(model),
               let url = URL(string: "http://127.0.0.1:\(port)/api/\(path)") else {
-            throw SkydiveError.runtime("Enter a valid local Ollama port and model tag.")
+            throw SkyFloeError.runtime("Enter a valid local Ollama port and model tag.")
         }
         var request = URLRequest(url: url)
         if let json {
@@ -151,7 +151,7 @@ struct Ollama {
         try check(data.1, data: data.0)
         let answer = try JSONDecoder().decode(Reply.self, from: data.0).message.content
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !answer.isEmpty else { throw SkydiveError.invalidDecision }
+        guard !answer.isEmpty else { throw SkyFloeError.invalidDecision }
         return answer
     }
 
@@ -170,7 +170,7 @@ struct Ollama {
         for try await line in bytes.lines {
             try Task.checkCancellation()
             let update = try JSONDecoder().decode(Update.self, from: Data(line.utf8))
-            if let error = update.error { throw SkydiveError.runtime(error) }
+            if let error = update.error { throw SkyFloeError.runtime(error) }
             if update.status == "success" { return }
             if let digest = update.digest, let completed = update.completed, completed >= 0 {
                 layers[digest] = max(layers[digest] ?? 0, completed)
@@ -180,17 +180,17 @@ struct Ollama {
                 await progress(status.capitalized)
             }
         }
-        throw SkydiveError.runtime("The model download ended before it finished.")
+        throw SkyFloeError.runtime("The model download ended before it finished.")
     }
 
     private func check(_ response: URLResponse, data: Data? = nil) throws {
         guard let code = (response as? HTTPURLResponse)?.statusCode else {
-            throw SkydiveError.runtimeOffline
+            throw SkyFloeError.runtimeOffline
         }
         guard (200..<300).contains(code) else {
             struct Failure: Decodable { let error: String }
             let message = data.flatMap { try? JSONDecoder().decode(Failure.self, from: $0).error }
-            throw SkydiveError.runtime(message ?? "Ollama returned HTTP \(code).")
+            throw SkyFloeError.runtime(message ?? "Ollama returned HTTP \(code).")
         }
     }
 }

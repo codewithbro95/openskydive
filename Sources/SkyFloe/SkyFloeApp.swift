@@ -2,11 +2,16 @@ import SwiftUI
 import Carbon.HIToolbox
 
 @main
-struct OpenSkydiveApp: App {
-    @NSApplicationDelegateAdaptor(SkydiveDelegate.self) private var delegate
+struct SkyFloeApp: App {
+    @NSApplicationDelegateAdaptor(SkyFloeDelegate.self) private var delegate
 
     var body: some Scene {
-        MenuBarExtra("Open Skydive", systemImage: delegate.session.microphoneActive ? "waveform.circle.fill" : "location.north.circle") {
+        MenuBarExtra("SkyFloe", systemImage: delegate.session.microphoneActive ? "waveform.circle.fill" : "location.north.circle") {
+            Button("About SkyFloe") {
+                NSApplication.shared.orderFrontStandardAboutPanel(nil)
+                NSApp.activate()
+            }
+            Divider()
             Button(delegate.session.voiceEnabled ? "Pause Listening" : "Start Listening") {
                 delegate.session.toggleVoice()
             }
@@ -18,7 +23,7 @@ struct OpenSkydiveApp: App {
             SettingsLink { Label("Settings…", systemImage: "gearshape") }
                 .keyboardShortcut(",", modifiers: .command)
             Divider()
-            Button("Quit Open Skydive") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+            Button("Quit SkyFloe") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         }
 
         Settings {
@@ -30,7 +35,7 @@ struct OpenSkydiveApp: App {
 }
 
 @MainActor
-private final class SkydiveDelegate: NSObject, NSApplicationDelegate {
+private final class SkyFloeDelegate: NSObject, NSApplicationDelegate {
     let session = Session()
     private let shortcuts = DesktopShortcuts()
 

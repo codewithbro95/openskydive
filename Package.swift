@@ -2,11 +2,11 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenSkydive",
+    name: "SkyFloe",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "OpenSkydive", targets: ["OpenSkydive"])],
+    products: [.executable(name: "SkyFloe", targets: ["SkyFloe"])],
     targets: [
-        .executableTarget(name: "OpenSkydive"),
-        .testTarget(name: "OpenSkydiveTests", dependencies: ["OpenSkydive"])
+        .executableTarget(name: "SkyFloe"),
+        .testTarget(name: "SkyFloeTests", dependencies: ["SkyFloe"])
     ]
 )

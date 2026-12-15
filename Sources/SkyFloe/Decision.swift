@@ -22,33 +22,33 @@ struct Decision: Codable, Equatable {
 
     func validate(in mode: SessionMode) throws {
         guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              reason.count <= 400 else { throw SkydiveError.invalidDecision }
+              reason.count <= 400 else { throw SkyFloeError.invalidDecision }
         if mode == .guide, ![.point, .finish, .ask, .wait].contains(action) {
-            throw SkydiveError.guideOnly
+            throw SkyFloeError.guideOnly
         }
         switch action {
         case .click, .point:
             if let target {
-                guard target > 0 else { throw SkydiveError.invalidDecision }
+                guard target > 0 else { throw SkyFloeError.invalidDecision }
             } else {
                 guard let x, let y,
                       (0...1000).contains(x), (0...1000).contains(y) else {
-                    throw SkydiveError.invalidDecision
+                    throw SkyFloeError.invalidDecision
                 }
             }
         case .type, .open:
             guard let text, !text.isEmpty, text.count <= (action == .open ? 90 : 1500),
                   !text.unicodeScalars.contains(where: {
                       CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t"
-                  }) else { throw SkydiveError.invalidDecision }
+                  }) else { throw SkyFloeError.invalidDecision }
         case .key:
             guard let text, DesktopKey(rawValue: text.lowercased()) != nil else {
-                throw SkydiveError.invalidDecision
+                throw SkyFloeError.invalidDecision
             }
         case .scroll:
             guard let text, ["up", "down", "left", "right"].contains(text),
                   let x, let y, (0...1000).contains(x), (0...1000).contains(y) else {
-                throw SkydiveError.invalidDecision
+                throw SkyFloeError.invalidDecision
             }
         case .wait, .ask, .finish:
             break
@@ -155,7 +155,7 @@ enum ActionReview: Equatable {
     }
 }
 
-enum SkydiveError: LocalizedError {
+enum SkyFloeError: LocalizedError {
     case screenPermission, accessibilityPermission, screenUnavailable, focusChanged
     case invalidDecision, guideOnly, targetUnavailable, inputFailed, appNotFound(String)
     case runtimeOffline, modelUnavailable(String), runtime(String), voiceUnavailable(String)

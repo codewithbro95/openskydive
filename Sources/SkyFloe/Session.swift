@@ -6,7 +6,7 @@ import Observation
 final class Session {
     enum Phase: String {
         case idle = "Paused", connecting = "Starting", listening = "Listening"
-        case thinking = "Thinking", acting = "Working", review = "Review"
+        case transcribing = "Transcribing", thinking = "Thinking", acting = "Working", review = "Review"
         var isWorking: Bool { [.thinking, .acting, .review].contains(self) }
     }
 
@@ -23,12 +23,14 @@ final class Session {
         case mail(MailRequest)
     }
 
-    let voice = VoiceInput()
+    let voice: VoiceInput
     var voiceEnabled: Bool { voice.enabled }
     var microphoneActive: Bool { voice.active }
     private var operation: Phase?
+    private var thinkingUntil: ContinuousClock.Instant?
     var phase: Phase {
         if let operation { return operation }
+        if voice.hearing { return .transcribing }
         if voice.active { return .listening }
         return voice.enabled ? .connecting : .idle
     }
@@ -70,10 +72,14 @@ final class Session {
     @ObservationIgnored let overlay = DesktopOverlay()
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
+    init(voice: VoiceInput? = nil) {
+        self.voice = voice ?? VoiceInput()
+        self.voice.onUtterance = { [weak self] text in self?.receive(text) }
+        self.voice.onError = { [weak self] message in self?.say(message, hold: true) }
+    }
+
     func launch() {
         showHUD()
-        voice.onUtterance = { [weak self] text in self?.receive(text) }
-        voice.onError = { [weak self] message in self?.say(message, hold: true) }
         refreshPermissions()
         if listenAtLaunch { voice.start() }
     }
@@ -196,7 +202,7 @@ final class Session {
         case "stop listening", "pause listening", "go to sleep", "pause":
             stop()
             return
-        case "stop", "skydive stop", "cancel", "never mind", "nevermind", "forget it":
+        case "stop", "skyfloe stop", "cancel", "never mind", "nevermind", "forget it":
             cancelWork()
             return
         default:
@@ -217,6 +223,7 @@ final class Session {
         let prior = followUp
         followUp = nil
         operation = .thinking
+        thinkingUntil = ContinuousClock.now.advanced(by: .milliseconds(350))
         let capture = DesktopCapture()
         work = Task {
             do {
@@ -230,10 +237,10 @@ final class Session {
                 if !Task.isCancelled {
                     if let error = error as? URLError, [.cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
                         runtime = .offline
-                        say(SkydiveError.runtimeOffline.localizedDescription)
+                        say(SkyFloeError.runtimeOffline.localizedDescription)
                     } else {
                         if error is CancellationError { say("Skipped.") }
-                        else { say(error is DecodingError ? SkydiveError.invalidDecision.localizedDescription : error.localizedDescription) }
+                        else { say(error is DecodingError ? SkyFloeError.invalidDecision.localizedDescription : error.localizedDescription) }
                     }
                 }
             }
@@ -241,6 +248,10 @@ final class Session {
             overlay.clearCursor()
             overlay.hideLaunchTile()
             await capture.stop()
+            if operation == .thinking, let until = thinkingUntil, !Task.isCancelled {
+                try? await Task.sleep(until: until, clock: .continuous)
+            }
+            thinkingUntil = nil
             work = nil
             operation = nil
             if let next = pendingRequest {
@@ -267,7 +278,7 @@ final class Session {
             let input = SpokenIntent.instruction(input)
             request = input
             let clean = SpokenIntent.clean(input)
-            if ["hi", "hello", "hey skydive", "can you hear me", "hear me", "are you there", "hey", "hi skydive", "hello skydive"].contains(clean) {
+            if ["hi", "hello", "hey skyfloe", "can you hear me", "hear me", "are you there", "hey", "hi skyfloe", "hello skyfloe"].contains(clean) {
                 return "Yes, I can hear you."
             }
             if ["clear that", "clear the screen", "clear the note", "clear the pointer"].contains(clean) { return nil }
@@ -303,15 +314,15 @@ final class Session {
         }
         let named = NamedControl.plan(request, mode: selectedMode)
         if named == nil { try await requireModel(client) }
-        guard screenAllowed else { throw SkydiveError.screenPermission }
-        guard selectedMode == .guide || controlAllowed else { throw SkydiveError.accessibilityPermission }
+        guard screenAllowed else { throw SkyFloeError.screenPermission }
+        guard selectedMode == .guide || controlAllowed else { throw SkyFloeError.accessibilityPermission }
         watchUserInput()
         return try await run(request, mode: selectedMode, client: client, capture: capture, named: named)
     }
 
     private func compose(_ mail: inout MailRequest) async throws -> String {
         if let name = mail.recipient, !name.isEmpty, mail.draft == nil {
-            guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+            guard controlAllowed else { throw SkyFloeError.accessibilityPermission }
             guard let draft = try await prepareDraft(to: name) else { return "I left the draft open." }
             mail.draft = draft
         }
@@ -320,14 +331,14 @@ final class Session {
             followUp = .mail(mail)
             return question
         }
-        guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+        guard controlAllowed else { throw SkyFloeError.accessibilityPermission }
         return try await finishDraft(mail)
     }
 
     private func requireModel(_ client: Ollama) async throws {
         guard try await client.isInstalled() else {
             runtime = .missing
-            throw SkydiveError.modelUnavailable(client.model)
+            throw SkyFloeError.modelUnavailable(client.model)
         }
         runtime = .ready
     }
@@ -342,7 +353,7 @@ final class Session {
         for step in 1...14 {
             try Task.checkCancellation()
             guard let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != ownPID else {
-                throw SkydiveError.focusChanged
+                throw SkyFloeError.focusChanged
             }
             let pid = front.processIdentifier
             let name = front.localizedName ?? "Current app"
@@ -351,7 +362,7 @@ final class Session {
             overlay.move(to: frame.displayID)
             let snapshot = await DesktopAccess.snapshot(pid: pid, bounds: frame.bounds)
             if snapshot.isSecure {
-                throw SkydiveError.runtime("Move focus away from the password field before continuing.")
+                throw SkyFloeError.runtime("Move focus away from the password field before continuing.")
             }
             let focused = snapshot.focusedRole.map { "Focused: \($0) \(snapshot.focusedLabel ?? "")" } ?? ""
             let controls = ([focused] + snapshot.controls.map(\.description)).filter { !$0.isEmpty }.joined(separator: "\n")
@@ -359,13 +370,13 @@ final class Session {
             if let named, step <= named.count {
                 let command = named[step - 1]
                 if let expectedApp = command.app, expectedApp.caseInsensitiveCompare(name) != .orderedSame {
-                    throw SkydiveError.runtime("Bring \(expectedApp) to the front and run the request again.")
+                    throw SkyFloeError.runtime("Bring \(expectedApp) to the front and run the request again.")
                 }
-                if let directPID, directPID != pid { throw SkydiveError.focusChanged }
+                if let directPID, directPID != pid { throw SkyFloeError.focusChanged }
                 direct = command.resolve(snapshot.controls.map { ($0.id, $0.role, $0.label) })
                 if direct == nil { direct = await command.readText(in: frame.image) }
                 if named.count > 1, direct == nil {
-                    throw SkydiveError.runtime("Couldn’t locate “\(command.label)” in \(name).")
+                    throw SkyFloeError.runtime("Couldn’t locate “\(command.label)” in \(name).")
                 }
                 if direct != nil { directPID = pid }
             }
@@ -379,7 +390,7 @@ final class Session {
                                                    controls: controls, history: Array(history.suffix(4)), image: frame.image)
             }
             try Task.checkCancellation()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkydiveError.focusChanged }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkyFloeError.focusChanged }
             if decision.action == .ask {
                 followUp = .model(request: request, question: decision.reason, mode: mode)
                 return decision.reason
@@ -388,12 +399,12 @@ final class Session {
 
             repeats = previousDecision == decision.identity ? repeats + 1 : 0
             guard repeats < (decision.action == .wait ? 3 : 2) else {
-                throw SkydiveError.runtime("The model repeated the same step. Give it a narrower instruction.")
+                throw SkyFloeError.runtime("The model repeated the same step. Give it a narrower instruction.")
             }
             previousDecision = decision.identity
 
             let control = decision.target.flatMap { id in snapshot.controls.first { $0.id == id } }
-            if decision.target != nil && control == nil { throw SkydiveError.targetUnavailable }
+            if decision.target != nil && control == nil { throw SkyFloeError.targetUnavailable }
             let point = control?.point ?? decision.point(in: frame.bounds)
             if decision.action == .point, let point {
                 overlay.point(at: point, on: frame.displayID)
@@ -426,7 +437,7 @@ final class Session {
             }
 
             try Task.checkCancellation()
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkydiveError.focusChanged }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkyFloeError.focusChanged }
             try await perform(decision, control: control, point: point, pid: pid, snapshot: snapshot, frame: frame)
             if cursorPoint != nil { overlay.pulseCursor() }
             let detail = control.map { "\($0.label) · \(decision.reason)" } ?? decision.reason
@@ -437,7 +448,7 @@ final class Session {
             }
             try await Task.sleep(for: decision.action == .wait ? .milliseconds(750) : .milliseconds(420))
         }
-        throw SkydiveError.runtime("The 14-step limit was reached. Give Open Skydive a shorter follow-up.")
+        throw SkyFloeError.runtime("The 14-step limit was reached. Give SkyFloe a shorter follow-up.")
     }
 
     private func perform(_ decision: Decision, control: AccessControl?, point: CGPoint?, pid: pid_t,
@@ -445,14 +456,14 @@ final class Session {
         switch decision.action {
         case .open:
             let name = decision.text ?? ""
-            guard let url = DesktopInput.installedApp(name) else { throw SkydiveError.appNotFound(name) }
+            guard let url = DesktopInput.installedApp(name) else { throw SkyFloeError.appNotFound(name) }
             try await openVisibly(url)
         case .wait:
             return
         case .type, .key:
             let current = DesktopAccess.focus(pid)
             guard !current.isSecure, DesktopInput.sameControl(snapshot.focused, current.focused) else {
-                throw SkydiveError.focusChanged
+                throw SkyFloeError.focusChanged
             }
             if decision.action == .type {
                 try await DesktopInput.type(decision.text ?? "", pid: pid, focused: current.focused)
@@ -460,12 +471,12 @@ final class Session {
                 try DesktopInput.key(key)
             }
         case .click, .scroll:
-            guard var point, frame.bounds.contains(point) else { throw SkydiveError.targetUnavailable }
+            guard var point, frame.bounds.contains(point) else { throw SkyFloeError.targetUnavailable }
             if let control {
                 guard let current = DesktopAccess.center(control.element),
                       hypot(current.x - point.x, current.y - point.y) < 14,
                       DesktopAccess.string(control.element, kAXRoleAttribute) == control.role else {
-                    throw SkydiveError.targetUnavailable
+                    throw SkyFloeError.targetUnavailable
                 }
                 point = current
             }
@@ -475,7 +486,7 @@ final class Session {
             AXUIElementSetMessagingTimeout(system, 0.12)
             guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
                   let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid else {
-                throw SkydiveError.targetUnavailable
+                throw SkyFloeError.targetUnavailable
             }
             if decision.action == .scroll {
                 try DesktopInput.scroll(decision.text ?? "", at: point, pid: pid)
@@ -530,6 +541,7 @@ final class Session {
         pendingRequest = nil
         work?.cancel()
         approve(false)
+        operation = nil
         removeMonitor()
         clearNote()
         overlay.clearCursor()
@@ -556,6 +568,7 @@ final class Session {
                     guard hypot(location.x - anchor.x, location.y - anchor.y) > 5 else { return }
                 }
                 self.cancelWork()
+                self.say("Stopped when you took over.")
             }
         }
     }

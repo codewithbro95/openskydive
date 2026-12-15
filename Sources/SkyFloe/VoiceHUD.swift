@@ -7,9 +7,9 @@ struct VoiceHUD: View {
         VStack(spacing: 5) {
             FlightMark(voice: session.voice, phase: session.phase)
                 .frame(width: 46, height: 46)
-                .accessibilityLabel("Open Skydive")
+                .accessibilityLabel("SkyFloe")
             HStack(spacing: 8) {
-                HUDStatus(phase: session.phase, microphoneActive: session.microphoneActive)
+                HUDStatus(phase: session.phase, microphoneActive: session.microphoneActive, voice: session.voice)
                 Button {
                     if session.phase.isWorking || session.voiceEnabled {
                         session.stop()
@@ -39,18 +39,17 @@ struct VoiceHUD: View {
 private struct HUDStatus: View {
     let phase: Session.Phase
     let microphoneActive: Bool
+    let voice: VoiceInput
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 6) {
             if microphoneActive {
-                Image(systemName: "waveform")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(FlightColors.aqua)
-                    .accessibilityHidden(true)
+                MicMeter(voice: voice)
+                    .frame(width: 14, height: 13)
             }
-            let label = Text(phase.rawValue).font(.system(size: 12, weight: .semibold))
-            if phase == .thinking && !reduceMotion {
+            let label = Text(phase == .acting ? "Thinking" : phase.rawValue).font(.system(size: 12, weight: .semibold))
+            if (phase == .thinking || phase == .acting) && !reduceMotion {
                 label.foregroundStyle(FlightColors.quiet)
                     .overlay {
                         TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
@@ -68,6 +67,63 @@ private struct HUDStatus: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: microphoneActive)
+    }
+}
+
+private struct MicMeter: View {
+    let voice: VoiceInput
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let volume = voice.volume
+        HStack(spacing: 1.5) {
+            ForEach(0..<5, id: \.self) { index in
+                let height = CGFloat(12 - abs(2 - index) * 3)
+                Capsule()
+                    .fill(FlightColors.aqua)
+                    .frame(width: 1.6, height: min(13, 2.5 + volume * height))
+            }
+        }
+        .animation(reduceMotion ? nil : .linear(duration: 0.08), value: volume)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A separate, click-through panel keeps transcript layout changes away from
+/// the stop button and the user's frontmost application.
+struct LiveCaptions: View {
+    let voice: VoiceInput
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let warning = voice.diagnostic
+        let text = warning ?? (voice.showCaptions ? voice.caption : "")
+        VStack(spacing: 0) {
+            if !text.isEmpty {
+                HStack(spacing: 9) {
+                    Image(systemName: warning != nil ? "mic.badge.exclamationmark" : "quote.opening")
+                        .foregroundStyle(warning != nil ? .orange : FlightColors.aqua)
+                        .font(.system(size: 12, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(verbatim: text)
+                        .font(.system(size: 16, weight: .medium))
+                        .lineLimit(3)
+                        .truncationMode(.head)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(FlightColors.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(warning == nil ? "You said \(text)" : text)
+                }
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .glassCapsule(bubble: true)
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 5)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.13), value: text.isEmpty)
     }
 }
 

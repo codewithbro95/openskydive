@@ -1,10 +1,10 @@
 import XCTest
-@testable import OpenSkydive
+@testable import SkyFloe
 
 final class VoiceTests: XCTestCase {
     func testSpokenCalculatorExamplesUseRealButtonNames() throws {
         for phrase in ["Can you calculate what is five times three?", "5 × 3", "5 x 3", "What's 5*3?",
-                       "Hey Skydive, could you multiply five by three?", "Open Calculator and calculate 5 times 3.",
+                       "Hey SkyFloe, could you multiply five by three?", "Hey Sky Flow, multiply five by three.", "Open Calculator and calculate 5 times 3.",
                        "How much is five times three for me?", "What’s five times three?"] {
             let calculation = try XCTUnwrap(CalculatorRequest(phrase), phrase)
             XCTAssertEqual(calculation.buttons, ["All Clear", "5", "Multiply", "3", "Equals"], phrase)
@@ -30,8 +30,11 @@ final class VoiceTests: XCTestCase {
         XCTAssertGreaterThan(SpokenIntent.silenceMilliseconds(after: "send an email to"),
                              SpokenIntent.silenceMilliseconds(after: "open calculator"))
         XCTAssertEqual(SpokenIntent.appName("Open the calculator, please."), "Calculator")
+        XCTAssertEqual(SpokenIntent.appName("Open up my calculator."), "Calculator")
+        XCTAssertGreaterThan(SpokenIntent.silenceMilliseconds(after: "can you calculate what is 5"),
+                             SpokenIntent.silenceMilliseconds(after: "can you calculate what is 5 times 3"))
         XCTAssertEqual(SpokenIntent.appName("Could you open Chrome?"), "Google Chrome")
-        XCTAssertEqual(SpokenIntent.instruction("Hey Sky Dive, could you please open Calculator?"), "open Calculator?")
+        XCTAssertEqual(SpokenIntent.instruction("Hey Sky Flow, could you please open Calculator?"), "open Calculator?")
         XCTAssertEqual(SpokenIntent.literalText("Type Hello, Andrew."), "Hello, Andrew.")
         XCTAssertTrue(SpokenIntent.isQuestion("What's the capital of Portugal?"))
         XCTAssertTrue(SpokenIntent.refersToScreen("What do you see on this screen?"))

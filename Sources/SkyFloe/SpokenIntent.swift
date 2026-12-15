@@ -11,7 +11,7 @@ enum SpokenIntent {
     /// the conversational lead-in to a fresh command.
     static func instruction(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"^(?:(?:hey|hi|okay|ok)[, ]+)?(?:open )?sky ?dive[, ]+"#,
+            .replacingOccurrences(of: #"^(?:(?:hey|hi|okay|ok)[, ]+)?sky ?flo[ew][, ]+"#,
                                   with: "", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: #"^(?:(?:(?:can|could|would) you|please)[, ]+)+"#,
                                   with: "", options: [.regularExpression, .caseInsensitive])
@@ -19,7 +19,15 @@ enum SpokenIntent {
 
     static func silenceMilliseconds(after text: String) -> Int {
         if text == "stop" { return 240 }
-        let trailing = ["to", "and", "then", "is", "a", "an", "the", "please", "for", "times", "plus", "minus", "by", "saying", "that", "um", "uh", "open", "type", "calculate", "go", "divided", "multiply", "equals", "hey", "skydive"]
+        // Streaming recognition often emits the first operand separately,
+        // especially just after the model starts. Give it time for the rest.
+        let instruction = clean(instruction(text))
+        if instruction.range(of: #"^(?:calculate|compute|multiply|divide|what is|what's|how much is|work out)\b"#,
+                             options: .regularExpression) != nil,
+           CalculatorRequest(instruction) == nil,
+           instruction.range(of: #"\b(?:[0-9]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand)$"#,
+                             options: .regularExpression) != nil { return 2_100 }
+        let trailing = ["to", "and", "then", "is", "a", "an", "the", "please", "for", "times", "plus", "minus", "by", "saying", "that", "um", "uh", "open", "type", "calculate", "go", "divided", "multiply", "equals", "hey", "skyfloe"]
         if let last = text.split(separator: " ").last, trailing.contains(String(last)) { return 1_500 }
         if appName(text) != nil || CalculatorRequest(text) != nil { return 570 }
         return 890
@@ -55,7 +63,7 @@ enum SpokenIntent {
     }
 
     static func appName(_ request: String) -> String? {
-        let pattern = #"^(?:(?:hey[,]? skydive[,]? |(?:can|could|would) you |please ))*(?:open|launch|start)\s+(?:the\s+)?([\p{L}\p{N}][\p{L}\p{N} .&+-]{0,60}?)(?:\s+app)?(?:[, ]+(?:please|for me))?[.!?]?$"#
+        let pattern = #"^(?:(?:hey[,]? skyfloe[,]? |(?:can|could|would) you |please ))*(?:open(?: up)?|launch|start|bring up|pull up)\s+(?:(?:the|my|a)\s+)?([\p{L}\p{N}][\p{L}\p{N} .&+-]{0,60}?)(?:\s+app)?(?:[, ]+(?:please|for me))?[.!?]?$"#
         let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let groups = captures(pattern, in: text), let candidate = groups.first,
               candidate.range(of: #"\b(and|then|with|after|before)\b"#, options: [.regularExpression, .caseInsensitive]) == nil else {
@@ -88,7 +96,7 @@ struct CalculatorRequest: Equatable {
             .replacingOccurrences(of: #"[, ]+(?:please|for me)[.!?]?$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"^divide (.+?) by (.+)$"#, with: "$1 divided by $2", options: .regularExpression)
             .replacingOccurrences(of: #"^multiply (.+?) by (.+)$"#, with: "$1 times $2", options: .regularExpression)
-        let pattern = #"^(?:(?:hey[,]? skydive[,]?|(?:can|could|would) you|please|calculate|compute|what is|what's|how much is|tell me|work out|in calculator)[, ]+)*(.+?)\s*(multiplied by|divided by|times|plus|minus|over|[×*÷/+−-]|\bx\b)\s*(.+?)(?:\s+(?:equals|equal|for me|in calculator))?[.!?]?$"#
+        let pattern = #"^(?:(?:hey[,]? skyfloe[,]?|(?:can|could|would) you|please|calculate|compute|what is|what's|how much is|tell me|work out|in calculator)[, ]+)*(.+?)\s*(multiplied by|divided by|times|plus|minus|over|[×*÷/+−-]|\bx\b)\s*(.+?)(?:\s+(?:equals|equal|for me|in calculator))?[.!?]?$"#
         guard let parts = SpokenIntent.captures(pattern, in: text), parts.count == 3,
               let left = Self.number(parts[0]), let right = Self.number(parts[2]) else { return nil }
         self.left = left

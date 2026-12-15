@@ -46,7 +46,7 @@ extension Session {
             if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == id { return app }
             try await Task.sleep(for: .milliseconds(65))
         }
-        throw SkydiveError.focusChanged
+        throw SkyFloeError.focusChanged
     }
 
     func display(for point: CGPoint) -> CGDirectDisplayID {
@@ -55,31 +55,31 @@ extension Session {
 
     func checkFront(_ pid: pid_t) throws {
         try Task.checkCancellation()
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkydiveError.focusChanged }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkyFloeError.focusChanged }
     }
 
     func press(_ control: AccessControl, in pid: pid_t) async throws {
         try checkFront(pid)
-        guard let point = DesktopAccess.center(control.element) else { throw SkydiveError.targetUnavailable }
+        guard let point = DesktopAccess.center(control.element) else { throw SkyFloeError.targetUnavailable }
         let id = display(for: point)
         overlay.move(to: id)
         try await overlay.moveCursor(to: point, on: id)
         try checkFront(pid)
         guard let live = DesktopAccess.center(control.element), hypot(live.x - point.x, live.y - point.y) < 12,
               let label = DesktopAccess.label(control.element),
-              String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80)) == control.label else { throw SkydiveError.targetUnavailable }
+              String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80)) == control.label else { throw SkyFloeError.targetUnavailable }
         guard AXUIElementPerformAction(control.element, kAXPressAction as CFString) == .success else {
-            throw SkydiveError.inputFailed
+            throw SkyFloeError.inputFailed
         }
         overlay.pulseCursor()
         try await Task.sleep(for: .milliseconds(90))
     }
 
     func calculate(_ request: CalculatorRequest) async throws -> String {
-        guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+        guard controlAllowed else { throw SkyFloeError.accessibilityPermission }
         let identifier = "com.apple.calculator"
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else {
-            throw SkydiveError.appNotFound("Calculator")
+            throw SkyFloeError.appNotFound("Calculator")
         }
         beginActing()
         if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != identifier {
@@ -102,7 +102,7 @@ extension Session {
             if label == "All Clear", initialValue == "0" { continue }
             let candidates = label == "All Clear" ? ["All Clear", "Clear", "AC", "C"] : [label]
             guard let control = buttons.first(where: { candidates.contains($0.label) }) else {
-                throw SkydiveError.runtime("I can’t find \(label). Switch Calculator to Basic mode.")
+                throw SkyFloeError.runtime("I can’t find \(label). Switch Calculator to Basic mode.")
             }
             controls.append(control)
         }
@@ -117,7 +117,7 @@ extension Session {
             }
             try await Task.sleep(for: .milliseconds(65))
         }
-        throw SkydiveError.runtime("I couldn’t read the result in Calculator.")
+        throw SkyFloeError.runtime("I couldn’t read the result in Calculator.")
     }
 
     func visit(_ address: URL, browser: String?) async throws -> String {
@@ -127,7 +127,7 @@ extension Session {
         } else {
             url = NSWorkspace.shared.urlForApplication(toOpen: address)
         }
-        guard let url else { throw SkydiveError.appNotFound(browser ?? "your browser") }
+        guard let url else { throw SkyFloeError.appNotFound(browser ?? "your browser") }
         try await openVisibly(url)
         try Task.checkCancellation()
         let config = NSWorkspace.OpenConfiguration()
@@ -137,15 +137,15 @@ extension Session {
     }
 
     func typeInFocusedField(_ text: String) async throws {
-        guard controlAllowed else { throw SkydiveError.accessibilityPermission }
+        guard controlAllowed else { throw SkyFloeError.accessibilityPermission }
         guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier else {
-            throw SkydiveError.focusChanged
+            throw SkyFloeError.focusChanged
         }
         beginActing()
         let pid = app.processIdentifier
         let focus = DesktopAccess.focus(pid)
         guard !focus.isSecure, let field = focus.focused, let point = DesktopAccess.center(field) else {
-            throw SkydiveError.runtime("Select a text field first.")
+            throw SkyFloeError.runtime("Select a text field first.")
         }
         try await overlay.moveCursor(to: point, on: display(for: point))
         let action = Decision(action: .type, reason: "Type into the selected field.", text: text)

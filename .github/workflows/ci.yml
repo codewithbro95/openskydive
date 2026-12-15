@@ -1,15 +1,30 @@
-name: macOS
+name: CI
+
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: Test and package macOS
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: swift test
-      - run: ./Scripts/build-app.sh
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test
+        run: swift test
+      - name: Validate release metadata
+        run: python3 Scripts/release-metadata.py
+      - name: Package app
+        run: ./Scripts/build-app.sh

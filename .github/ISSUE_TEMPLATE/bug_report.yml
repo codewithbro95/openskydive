@@ -1,0 +1,38 @@
+name: Bug report
+description: Report reproducible SkyFloe behavior
+title: 'Bug: '
+body:
+  - type: markdown
+    attributes:
+      value: 'Use dummy data. Report security issues privately as described in SECURITY.md.'
+  - type: input
+    id: version
+    attributes:
+      label: SkyFloe version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: macOS version and Mac architecture
+      placeholder: 'macOS 26, Apple silicon'
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the spoken request, target app, and permissions involved.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Model tag, Ollama version, microphone/channel, and redacted logs if relevant.

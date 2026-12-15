@@ -33,15 +33,15 @@ final class DesktopCapture {
             }
             try await Task.sleep(for: .milliseconds(50))
         }
-        throw SkydiveError.screenUnavailable
+        throw SkyFloeError.screenUnavailable
     }
 
     private func start(_ id: CGDirectDisplayID) async throws {
-        guard CGPreflightScreenCaptureAccess() else { throw SkydiveError.screenPermission }
+        guard CGPreflightScreenCaptureAccess() else { throw SkyFloeError.screenPermission }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         guard let display = content.displays.first(where: { $0.displayID == id }) else {
-            throw SkydiveError.screenUnavailable
+            throw SkyFloeError.screenUnavailable
         }
         let excluded = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
         let ownWindows = content.windows.filter {
@@ -79,7 +79,7 @@ final class DesktopCapture {
 }
 
 private final class FrameBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    let queue = DispatchQueue(label: "org.openskydive.screen", qos: .userInitiated)
+    let queue = DispatchQueue(label: "org.skyfloe.screen", qos: .userInitiated)
     private let context = CIContext(options: [.cacheIntermediates: false])
     private var latest: CVPixelBuffer?
     private var stopped = false
@@ -354,7 +354,7 @@ enum DesktopInput {
     }
 
     static func open(_ name: String) async throws {
-        guard let url = installedApp(name) else { throw SkydiveError.appNotFound(name) }
+        guard let url = installedApp(name) else { throw SkyFloeError.appNotFound(name) }
         try await launch(url)
     }
 
@@ -368,7 +368,7 @@ enum DesktopInput {
     static func click(_ point: CGPoint, pid: pid_t) throws {
         guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
-            throw SkydiveError.inputFailed
+            throw SkyFloeError.inputFailed
         }
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
@@ -381,7 +381,7 @@ enum DesktopInput {
         let horizontal: Int32 = direction == "right" ? -4 : direction == "left" ? 4 : 0
         guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
                                   wheel1: vertical, wheel2: horizontal, wheel3: 0) else {
-            throw SkydiveError.inputFailed
+            throw SkyFloeError.inputFailed
         }
         event.location = point
         post(event, pid: pid)
@@ -402,7 +402,7 @@ enum DesktopInput {
             let current = DesktopAccess.focus(pid)
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   !current.isSecure, sameControl(focused, current.focused) else {
-                throw SkydiveError.focusChanged
+                throw SkyFloeError.focusChanged
             }
             let chunk = remaining.prefix(12)
             remaining = remaining.dropFirst(chunk.count)
@@ -427,7 +427,7 @@ enum DesktopInput {
     private static func keyEvents(_ key: CGKeyCode) throws -> (CGEvent, CGEvent) {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false) else {
-            throw SkydiveError.inputFailed
+            throw SkyFloeError.inputFailed
         }
         return (down, up)
     }

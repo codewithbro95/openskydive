@@ -1,12 +1,12 @@
 import AppKit
 import CoreText
 import XCTest
-@testable import OpenSkydive
+@testable import SkyFloe
 
 final class ModelSmokeTests: XCTestCase {
     func testRealModelReadsAnImageAndSelectsNativeControls() async throws {
-        guard let value = ProcessInfo.processInfo.environment["SKYDIVE_SMOKE_PORT"], let port = Int(value) else {
-            throw XCTSkip("Set SKYDIVE_SMOKE_PORT to test a running local Ollama instance.")
+        guard let value = ProcessInfo.processInfo.environment["SKYFLOE_SMOKE_PORT"], let port = Int(value) else {
+            throw XCTSkip("Set SKYFLOE_SMOKE_PORT to test a running local Ollama instance.")
         }
         let client = Ollama(port: port, model: Ollama.defaultModel)
         let installed = try await client.isInstalled()

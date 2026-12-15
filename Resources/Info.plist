@@ -3,15 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>Open Skydive</string>
-    <key>CFBundleName</key><string>Open Skydive</string>
-    <key>CFBundleExecutable</key><string>OpenSkydive</string>
-    <key>CFBundleIdentifier</key><string>org.openskydive.desktop</string>
-    <key>CFBundleIconFile</key><string>Skydive</string>
+    <key>CFBundleDisplayName</key><string>SkyFloe</string>
+    <key>CFBundleName</key><string>SkyFloe</string>
+    <key>CFBundleExecutable</key><string>SkyFloe</string>
+    <key>CFBundleIdentifier</key><string>org.skyfloe.desktop</string>
+    <key>CFBundleIconFile</key><string>SkyFloe</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.2.0</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>0.0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Code With Bro and SkyFloe contributors</string>
     <key>LSUIElement</key><true/>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
