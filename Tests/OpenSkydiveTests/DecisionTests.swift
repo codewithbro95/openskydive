@@ -1,0 +1,64 @@
+import CoreGraphics
+import XCTest
+@testable import OpenSkydive
+
+final class DecisionTests: XCTestCase {
+    func testCoordinatesStayOnTheSelectedDisplay() throws {
+        let item = Decision(action: .point, reason: "Test", x: 1000, y: 1000)
+        let bounds = CGRect(x: -1920, y: -100, width: 1920, height: 1080)
+        try item.validate(in: .guide)
+        XCTAssertEqual(item.point(in: bounds), CGPoint(x: -1, y: 979))
+    }
+
+    func testGuideRejectsAllMutations() {
+        for action in [Decision.Action.click, .type, .key, .open, .scroll] {
+            XCTAssertThrowsError(try Decision(action: action, reason: "Test", x: 0, y: 0, text: "return").validate(in: .guide))
+        }
+    }
+
+    func testDecisionRejectsOutOfRangeAndUnsupportedShortcuts() {
+        XCTAssertThrowsError(try Decision(action: .click, reason: "Click", x: -1, y: 100).validate(in: .control))
+        XCTAssertThrowsError(try Decision(action: .key, reason: "Quit", text: "cmd+q").validate(in: .control))
+    }
+
+    func testReviewDistinguishesRiskyAndOrdinaryNativeControls() {
+        let click = Decision(action: .click, reason: "Click", target: 3)
+        XCTAssertEqual(ActionReview.assess(click, role: "AXButton", label: "Equals", appID: "com.apple.calculator", editable: false), .none)
+        for label in ["Send", "Delete file", "Share…"] {
+            guard case .required = ActionReview.assess(click, role: "AXButton", label: label, appID: "com.apple.finder", editable: false) else {
+                return XCTFail("Expected review for \(label)")
+            }
+        }
+        guard case .required = ActionReview.assess(click, role: nil, label: nil, appID: nil, editable: false) else {
+            return XCTFail("Expected review for coordinate click")
+        }
+    }
+
+    @MainActor
+    func testDirectLaunchOnlyMatchesAnExplicitKnownApp() {
+        XCTAssertEqual(Session.exactAppName("open calculator"), "Calculator")
+        XCTAssertNil(Session.exactAppName("Open Calculator and multiply 9 by 3"))
+        XCTAssertNil(Session.exactAppName("Open /tmp/untrusted.app"))
+    }
+
+    func testNamedControlSequenceUsesDistinctLabelsInOrder() throws {
+        let plan = try XCTUnwrap(NamedControl.plan(
+            "Click All Clear in Calculator, then click 7, then click Equals.",
+            mode: .control
+        ))
+        XCTAssertEqual(plan.map(\.label), ["all clear", "7", "equals"])
+        XCTAssertEqual(plan.first?.app, "calculator")
+        let controls = [(id: 1, role: "AXButton", label: "Equals"), (id: 2, role: "AXButton", label: "7")]
+        XCTAssertEqual(plan[1].resolve(controls)?.target, 2)
+        XCTAssertNil(plan[1].resolve(controls + [controls[1]]))
+        XCTAssertNil(NamedControl.plan("Click 7 and send the result", mode: .control))
+        XCTAssertNil(NamedControl.plan("Click Equals", mode: .guide))
+        XCTAssertEqual(NamedControl.plan("Point to the Equals button in Calculator.", mode: .guide)?.first?.label, "equals")
+    }
+
+    func testRemoteModelTagsAreRejected() {
+        XCTAssertTrue(Ollama.isLocalTag("qwen3-vl:2b"))
+        XCTAssertFalse(Ollama.isLocalTag("qwen3-vl:235b-cloud"))
+        XCTAssertFalse(Ollama.isLocalTag("https://remote.example/?cloud"))
+    }
+}
