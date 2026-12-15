@@ -31,7 +31,7 @@ install -m 644 Resources/mark.png "$bundle/Contents/Resources/mark.png"
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign "${CODESIGN_IDENTITY:--}" --timestamp=none "$bundle"
 codesign --verify --strict "$bundle"
-lipo -verify_arch "$arch" "$bundle/Contents/MacOS/SkyFloe"
+lipo "$bundle/Contents/MacOS/SkyFloe" -verify_arch "$arch"
 
 # Keep the app path stable between local builds for macOS permission prompts.
 ditto --norsrc "$bundle" "$dist_dir/SkyFloe.app"
