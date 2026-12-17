@@ -2,6 +2,8 @@ import Foundation
 import Vision
 
 struct NamedControl {
+    typealias Candidate = (id: Int, role: String, label: String)
+
     let action: Decision.Action
     let label: String
     let app: String?
@@ -36,12 +38,28 @@ struct NamedControl {
         app = Range(result.range(at: 3), in: trimmed).map { Self.normalize(String(trimmed[$0])) }
     }
 
-    func resolve(_ candidates: [(id: Int, role: String, label: String)]) -> Decision? {
-        let matches = candidates.filter { candidate in
-            (action != .click || candidate.role != "AXStaticText") && Self.normalize(candidate.label) == label
-        }
+    /// Only ground the user's first explicit instruction. Later model steps can
+    /// legitimately address a different control, even on the same screen.
+    static func firstTarget(request: String, mode: SessionMode, app: String,
+                            history: [String], controls: [Candidate]) throws -> Decision? {
+        guard history.isEmpty else { return nil }
+        let end = request.range(of: #"[.!?]\s+"#, options: .regularExpression)?.lowerBound ?? request.endIndex
+        guard let command = Self(String(request[..<end]), mode: mode) else { return nil }
+        guard command.app == nil || command.app == normalize(app) else { throw SkyFloeError.focusChanged }
+        guard command.matches(controls).count <= 1 else { throw SkyFloeError.targetUnavailable }
+        return command.resolve(controls)
+    }
+
+    func resolve(_ candidates: [Candidate]) -> Decision? {
+        let matches = matches(candidates)
         guard matches.count == 1, let match = matches.first else { return nil }
         return Decision(action: action, reason: explanation, target: match.id)
+    }
+
+    func matches(_ candidates: [Candidate]) -> [Candidate] {
+        candidates.filter { candidate in
+            (action != .click || candidate.role != "AXStaticText") && Self.normalize(candidate.label) == label
+        }
     }
 
     func readText(in image: Data) async -> Decision? {

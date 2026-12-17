@@ -44,12 +44,16 @@ private struct HUDStatus: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if microphoneActive {
+            if phase == .acting {
+                Image(systemName: "cursorarrow.click.2")
+                    .foregroundStyle(.white)
+                    .accessibilityHidden(true)
+            } else if microphoneActive {
                 MicMeter(voice: voice)
                     .frame(width: 14, height: 13)
             }
-            let label = Text(phase == .acting ? "Thinking" : phase.rawValue).font(.system(size: 12, weight: .semibold))
-            if (phase == .thinking || phase == .acting) && !reduceMotion {
+            let label = Text(phase.rawValue).font(.system(size: 12, weight: .semibold))
+            if phase == .thinking && !reduceMotion {
                 label.foregroundStyle(FlightColors.quiet)
                     .overlay {
                         TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
@@ -66,7 +70,7 @@ private struct HUDStatus: View {
                 label.foregroundStyle(FlightColors.text)
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: microphoneActive)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: phase)
     }
 }
 
@@ -132,28 +136,19 @@ struct ScreenNote: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if let review = session.review {
-                VStack(alignment: .leading, spacing: 10) {
-                    ScrollView {
-                        Text(review.action)
-                            .font(.system(size: 16, weight: .medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxHeight: 100)
-                    HStack {
-                        Text("Say “allow once” or “skip”.")
-                            .font(.caption).foregroundStyle(FlightColors.quiet)
-                        Spacer()
-                        GlassControls {
-                            Button("Skip") { session.approve(false) }.flightButton()
-                            Button("Allow once") { session.approve(true) }.flightProminent()
-                        }
+            if session.takeover.pending {
+                VStack(alignment: .leading, spacing: 12) {
+                    Label("Do you want to take over?", systemImage: "hand.raised")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("Say “yes” to take over or “no” to keep going.")
+                        .font(.callout).foregroundStyle(FlightColors.quiet)
+                    GlassControls {
+                        Button("Take over") { session.resolveTakeover(true) }.flightButton()
+                        Button("Keep going") { session.resolveTakeover(false) }.flightProminent()
                     }
                 }
                 .foregroundStyle(FlightColors.text)
-                .padding(15)
+                .padding(16)
                 .glassCapsule(bubble: true)
             } else if let reply = session.note {
                 note(reply)

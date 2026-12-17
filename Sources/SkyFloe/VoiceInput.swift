@@ -10,11 +10,48 @@ final class VoiceInput {
     private(set) var transcript = ""
     private(set) var caption = ""
     private(set) var hearing = false
-    private(set) var diagnostic: String?
+    private(set) var diagnostic: String? {
+        didSet { if let diagnostic, oldValue != diagnostic { onDiagnostic?(diagnostic) } }
+    }
     private(set) var backend = ""
     private(set) var inputs = [Microphone]()
     private(set) var input: Microphone?
     private(set) var channel = 1
+
+    private(set) var speechModel = SpeechModel.preferred
+    private(set) var speechDownload: String?
+    @ObservationIgnored private var speechTask: Task<Void, Never>?
+
+    func selectSpeech(_ model: SpeechModel) {
+        speechTask?.cancel()
+        speechDownload = nil
+        if !model.installed {
+            speechDownload = "Downloading \(model.rawValue) · \(model.size / 1_000_000) MB"
+            speechTask = Task { [weak self] in
+                do {
+                    try await model.download()
+                    try Task.checkCancellation()
+                    self?.activateSpeech(model)
+                } catch {
+                    if !Task.isCancelled { self?.speechDownload = error.localizedDescription }
+                }
+            }
+        } else { activateSpeech(model) }
+    }
+
+    private func activateSpeech(_ model: SpeechModel) {
+        speechDownload = nil
+        speechModel = model
+        defaults.set(model.rawValue, forKey: "speechModel")
+        if enabled { beginTurn() }
+    }
+
+    var pickup: VoicePickup {
+        didSet {
+            defaults.set(pickup.rawValue, forKey: "voicePickup")
+            if enabled, oldValue != pickup { beginTurn() }
+        }
+    }
 
     var showCaptions: Bool {
         didSet {
@@ -39,6 +76,9 @@ final class VoiceInput {
         }
     }
 
+    @ObservationIgnored var onDiagnostic: ((String) -> Void)?
+    @ObservationIgnored var onPrefix: ((String) -> Void)?
+    @ObservationIgnored private var startedClauses = [String]()
     @ObservationIgnored var onUtterance: ((String) -> Void)?
     @ObservationIgnored var onError: ((String) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults
@@ -54,13 +94,13 @@ final class VoiceInput {
     @ObservationIgnored private var lastSignal = ContinuousClock.now
     @ObservationIgnored private var lastVoice: ContinuousClock.Instant?
     @ObservationIgnored private var firstVoice: ContinuousClock.Instant?
-    @ObservationIgnored private var noiseFloor = 0.001
 
     init(recognizer: (any SpeechInput)? = nil, defaults: UserDefaults = .standard,
          microphones: @escaping () -> [Microphone] = Microphone.available) {
         self.defaults = defaults
         self.recognizer = recognizer ?? Dictation()
         self.microphones = microphones
+        pickup = VoicePickup(rawValue: defaults.string(forKey: "voicePickup") ?? "") ?? .nearby
         showCaptions = defaults.object(forKey: "liveCaptions") as? Bool ?? true
         localeID = defaults.string(forKey: "speechLocale") ?? "en-US"
         deviceID = defaults.string(forKey: "voiceDevice") ?? ""
@@ -113,10 +153,10 @@ final class VoiceInput {
         hearing = false
         firstVoice = nil
         lastVoice = nil
-        noiseFloor = 0.001
         diagnostic = nil
         volume = 0
         transcript = ""
+        startedClauses.removeAll()
         backend = ""
         recognizer.stop()
     }
@@ -135,16 +175,17 @@ final class VoiceInput {
                 }
                 let name = try await recognizer.start(
                     locale: localeID == "system" ? .current : Locale(identifier: localeID),
-                    microphone: input, channel: channel
+                    microphone: input, channel: channel, pickup: pickup
                 ) { [weak self] partial in
                     self?.receive(partial, id: id)
-                } level: { [weak self] rms in
-                    self?.updateMeter(rms, id: id)
+                } level: { [weak self] rms, passedGate in
+                    self?.updateMeter(rms, passedGate: passedGate, id: id)
                 } finish: { [weak self] error in
                     self?.finished(error, id: id)
                 }
                 guard turn == id else { return }
                 backend = name
+                onDiagnostic?("\(input.name) · channel \(channel) · \(pickup.rawValue) · \(name)")
                 lastBuffer = .now
                 lastSignal = .now
                 watchdog = Task { [weak self] in
@@ -161,7 +202,7 @@ final class VoiceInput {
         }
     }
 
-    private func updateMeter(_ rms: Float, id: UUID) {
+    private func updateMeter(_ rms: Float, passedGate: Bool, id: UUID) {
         guard turn == id else { return }
         let now = ContinuousClock.now
         lastBuffer = now
@@ -173,8 +214,7 @@ final class VoiceInput {
         }
         let level = min(1, max(0, (20 * log10(amplitude) + 60) / 46))
         if abs(level - volume) > 0.012 || (level == 0 && volume != 0) { volume = level }
-        noiseFloor += (amplitude - noiseFloor) * (amplitude < noiseFloor ? 0.15 : 0.006)
-        if amplitude > max(0.002, noiseFloor * 2.8) {
+        if passedGate, amplitude >= Double(pickup.threshold) * 0.63 {
             if firstVoice == nil { firstVoice = now }
             lastVoice = now
             if !hearing { hearing = true }
@@ -238,7 +278,18 @@ final class VoiceInput {
             commit(id)
             return
         }
-        let delay = SpokenIntent.silenceMilliseconds(after: command)
+        if let onPrefix {
+            let clauses = SpokenIntent.clauses(text)
+            if clauses.count > 1, clauses.map(SpokenIntent.clean).starts(with: startedClauses) {
+                for clause in clauses.dropLast().dropFirst(startedClauses.count) {
+                    startedClauses.append(SpokenIntent.clean(clause))
+                    onPrefix(clause)
+                }
+            }
+        }
+        let normalDelay = SpokenIntent.silenceMilliseconds(after: command)
+        // Whisper already includes microphone lookahead and a decode interval.
+        let delay = backend.hasPrefix("Whisper") && normalDelay < 1000 ? min(340, normalDelay) : normalDelay
         silence = Task {
             do {
                 try await Task.sleep(for: .milliseconds(delay))
@@ -270,7 +321,19 @@ final class VoiceInput {
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
             self?.caption = ""
         }
-        onUtterance?(text)
+        let started = startedClauses
+        startedClauses.removeAll()
+        if started.isEmpty || ["stop", "cancel", "stop listening", "skyfloe stop"].contains(SpokenIntent.clean(text)) {
+            onUtterance?(text)
+        } else {
+            let clauses = SpokenIntent.clauses(text)
+            if clauses.map(SpokenIntent.clean).starts(with: started) {
+                for remaining in clauses.dropFirst(started.count) { onUtterance?(remaining) }
+            } else {
+                onDiagnostic?("Speech changed after the first step. Stopping to avoid repeating an action.")
+                onUtterance?("cancel")
+            }
+        }
         if !continuous, enabled, turn == id { beginTurn() }
     }
 }

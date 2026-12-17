@@ -131,10 +131,7 @@ struct AccessControl {
     let role: String
     let label: String
     let point: CGPoint
-
-    var description: String {
-        "\(id): \(role), \(label)"
-    }
+    var candidate: NamedControl.Candidate { (id, role, label) }
 }
 
 struct AccessSnapshot: @unchecked Sendable {
@@ -160,6 +157,36 @@ struct AccessSnapshot: @unchecked Sendable {
 }
 
 enum DesktopAccess {
+    static func validate(_ control: AccessControl, pid: pid_t) throws -> CGPoint {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(control.element, &owner) == .success, owner == pid,
+              string(control.element, kAXRoleAttribute) == control.role,
+              let label = label(control.element),
+              String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80)) == control.label,
+              let live = center(control.element),
+              hypot(live.x - control.point.x, live.y - control.point.y) < 12,
+              (attribute(control.element, kAXEnabledAttribute) as? Bool) != false else {
+            throw SkyFloeError.targetUnavailable
+        }
+        return live
+    }
+
+    static func supportsPress(_ element: AXUIElement) -> Bool {
+        var actions: CFArray?
+        return AXUIElementCopyActionNames(element, &actions) == .success &&
+            (actions as? [String])?.contains(kAXPressAction) == true
+    }
+
+    static func isWithin(_ element: AXUIElement, control: AXUIElement) -> Bool {
+        var current: AXUIElement? = element
+        for _ in 0..<12 {
+            guard let item = current else { return false }
+            if CFEqual(item, control) { return true }
+            current = attribute(item, kAXParentAttribute).flatMap(asElement)
+        }
+        return false
+    }
+
     struct DockTarget: @unchecked Sendable {
         let element: AXUIElement
         let point: CGPoint
@@ -181,7 +208,7 @@ enum DesktopAccess {
                     let title = string(element, kAXTitleAttribute) ?? ""
                     let sameApp = url?.standardizedFileURL == appURL.standardizedFileURL
                     let sameName = names.contains { title.caseInsensitiveCompare($0) == .orderedSame }
-                    if (sameApp || sameName), let point = center(element),
+                    if (sameApp || (url == nil && sameName)), let point = center(element),
                        displays.contains(where: { $0.insetBy(dx: 4, dy: 4).contains(point) }) {
                         var hit: AXUIElement?
                         let system = AXUIElementCreateSystemWide()
@@ -199,26 +226,16 @@ enum DesktopAccess {
         }.value
     }
 
-    static func calculatorResult(from snapshot: AccessSnapshot) -> String? {
-        // Only read the current display. History rows can also contain numbers.
-        for control in snapshot.controls {
-            if control.role == "AXScrollArea", let value = string(control.element, kAXIdentifierAttribute),
-               let range = value.range(of: "StandardInputView;value:"),
-               let display = calculatorNumber(String(value[range.upperBound...])) { return display }
-            if control.role == "AXStaticText", control.label.caseInsensitiveCompare("Edit field") == .orderedSame,
-               let value = string(control.element, kAXValueAttribute),
-               let display = calculatorNumber(value) { return display }
+    static func visibleValues(_ snapshot: AccessSnapshot) -> [String] {
+        snapshot.controls.compactMap { item in
+            guard ["AXStaticText", "AXScrollArea", "AXTextField"].contains(item.role),
+                  string(item.element, kAXSubroleAttribute) != "AXSecureTextField" else { return nil }
+            if let value = string(item.element, kAXValueAttribute), !value.isEmpty { return String(value.prefix(120)) }
+            if let id = string(item.element, kAXIdentifierAttribute), let range = id.range(of: ";value:") {
+                return String(id[range.upperBound...].prefix(120))
+            }
+            return nil
         }
-        let values = snapshot.controls.filter { $0.role == "AXStaticText" }
-            .compactMap { string($0.element, kAXValueAttribute).flatMap(calculatorNumber) }
-        return values.count == 1 ? values.first : nil
-    }
-
-    static func calculatorNumber(_ text: String) -> String? {
-        let value = (text.components(separatedBy: "=").last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value.count <= 90, value.range(of: #"^[−+-]?(?:\d[\d.,\s]*)(?:[Ee][+−-]?\d+)?$"#,
-                                             options: .regularExpression) != nil else { return nil }
-        return value
     }
 
     static func window(_ pid: pid_t) -> AXUIElement? {
@@ -234,7 +251,7 @@ enum DesktopAccess {
         return url.scheme == "https" && url.host == "mail.google.com"
     }
 
-    private static func children(_ element: AXUIElement) -> [AXUIElement] {
+    static func children(_ element: AXUIElement) -> [AXUIElement] {
         var result: CFArray?
         guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 75, &result) == .success else { return [] }
         return result as? [AXUIElement] ?? []
@@ -285,7 +302,7 @@ enum DesktopAccess {
         return CGPoint(x: point.x + dimensions.width / 2, y: point.y + dimensions.height / 2)
     }
 
-    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
         return result
@@ -314,8 +331,8 @@ enum DesktopAccess {
             cursor += 1
             if let role = string(item, kAXRoleAttribute), roles.contains(role),
                let label = label(item) ?? (role == "AXStaticText" ? string(item, kAXValueAttribute) : nil)
-                    ?? (role == "AXScrollArea" && string(item, kAXIdentifierAttribute)?.hasPrefix("StandardInputView") == true
-                        ? "Calculator display" : nil),
+                    ?? (role == "AXScrollArea" && string(item, kAXIdentifierAttribute)?.contains(";value:") == true
+                        ? "Display" : nil),
                !label.isEmpty, let point = center(item), bounds.contains(point) {
                 let cleaned = String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80))
                 controls.append(AccessControl(id: controls.count + 1, element: item, role: role, label: cleaned, point: point))
@@ -330,7 +347,7 @@ enum DesktopAccess {
 enum DesktopInput {
     static let marker: Int64 = 0x4F534B59
 
-    static func installedApp(_ name: String) -> URL? {
+    static func installedApp(_ name: String) async -> URL? {
         let lookup = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let coreApps = [
             "calculator": "com.apple.calculator", "finder": "com.apple.finder", "textedit": "com.apple.TextEdit",
@@ -340,21 +357,18 @@ enum DesktopInput {
         ]
         let workspace = NSWorkspace.shared
         if let id = coreApps[lookup], let url = workspace.urlForApplication(withBundleIdentifier: id) { return url }
-        let directories = ["/Applications", "/Applications/Utilities", "/System/Applications",
-                           "/System/Applications/Utilities",
+        if name.contains("."), let url = workspace.urlForApplication(withBundleIdentifier: name) { return url }
+        let running = workspace.runningApplications.filter { $0.activationPolicy == .regular }.compactMap(\.bundleURL)
+        let directories = ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications",
                            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-        for directory in directories {
-            let candidates = (try? FileManager.default.contentsOfDirectory(
-                at: URL(fileURLWithPath: directory), includingPropertiesForKeys: nil)) ?? []
-            if let url = candidates.first(where: {
-                $0.pathExtension == "app" && $0.deletingPathExtension().lastPathComponent.lowercased() == lookup
-            }) { return url }
-        }
-        return nil
+        return await Task.detached(priority: .userInitiated) {
+            let urls = InstalledApps.discover(in: directories.map { URL(fileURLWithPath: $0) })
+            return InstalledApps.match(name, in: urls + running)
+        }.value
     }
 
     static func open(_ name: String) async throws {
-        guard let url = installedApp(name) else { throw SkyFloeError.appNotFound(name) }
+        guard let url = await installedApp(name) else { throw SkyFloeError.appNotFound(name) }
         try await launch(url)
     }
 
@@ -395,10 +409,10 @@ enum DesktopInput {
         post(up)
     }
 
-    static func type(_ text: String, pid: pid_t, focused: AXUIElement?) async throws {
+    static func type(_ text: String, pid: pid_t, focused: AXUIElement?, takeover: Takeover) async throws {
         var remaining = text[...]
         while !remaining.isEmpty {
-            try Task.checkCancellation()
+            try await takeover.checkpoint()
             let current = DesktopAccess.focus(pid)
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
                   !current.isSecure, sameControl(focused, current.focused) else {

@@ -21,19 +21,6 @@ final class DecisionTests: XCTestCase {
         XCTAssertThrowsError(try Decision(action: .key, reason: "Quit", text: "cmd+q").validate(in: .control))
     }
 
-    func testReviewDistinguishesRiskyAndOrdinaryNativeControls() {
-        let click = Decision(action: .click, reason: "Click", target: 3)
-        XCTAssertEqual(ActionReview.assess(click, role: "AXButton", label: "Equals", appID: "com.apple.calculator", editable: false), .none)
-        for label in ["Send", "Delete file", "Share…"] {
-            guard case .required = ActionReview.assess(click, role: "AXButton", label: label, appID: "com.apple.finder", editable: false) else {
-                return XCTFail("Expected review for \(label)")
-            }
-        }
-        guard case .required = ActionReview.assess(click, role: nil, label: nil, appID: nil, editable: false) else {
-            return XCTFail("Expected review for coordinate click")
-        }
-    }
-
     @MainActor
     func testDirectLaunchOnlyMatchesAnExplicitKnownApp() {
         XCTAssertEqual(SpokenIntent.appName("open calculator"), "Calculator")
@@ -56,9 +43,21 @@ final class DecisionTests: XCTestCase {
         XCTAssertEqual(NamedControl.plan("Point to the Equals button in Calculator.", mode: .guide)?.first?.label, "equals")
     }
 
+    func testModelTargetsAreGroundedOnlyForUniqueExplicitFirstSteps() {
+        let controls: [NamedControl.Candidate] = [(1, "AXButton", "Save"), (2, "AXButton", "Clear")]
+        func match(_ app: String, history: [String] = [], candidates: [NamedControl.Candidate]? = nil) throws -> Decision? {
+            try NamedControl.firstTarget(request: "Click the Clear button in Screen Test. Use its label.",
+                                         mode: .control, app: app, history: history, controls: candidates ?? controls)
+        }
+        XCTAssertEqual(try match("Screen Test")?.target, 2)
+        XCTAssertThrowsError(try match("Screen Test", candidates: controls + [(3, "AXButton", "Clear")]))
+        XCTAssertNil(try match("Screen Test", history: ["Clicked Clear."]))
+        XCTAssertThrowsError(try match("Other App"))
+    }
+
     func testRemoteModelTagsAreRejected() {
-        XCTAssertTrue(Ollama.isLocalTag("qwen3-vl:2b"))
-        XCTAssertFalse(Ollama.isLocalTag("qwen3-vl:235b-cloud"))
-        XCTAssertFalse(Ollama.isLocalTag("https://remote.example/?cloud"))
+        XCTAssertTrue(ModelClient.isLocalTag("qwen3-vl:2b"))
+        XCTAssertFalse(ModelClient.isLocalTag("qwen3-vl:235b-cloud"))
+        XCTAssertFalse(ModelClient.isLocalTag("https://remote.example/?cloud"))
     }
 }

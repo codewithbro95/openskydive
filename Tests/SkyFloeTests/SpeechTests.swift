@@ -9,24 +9,51 @@ private final class FakeInput: SpeechInput {
     var level: (@MainActor (Float) -> Void)?
     var finish: (@MainActor (Error?) -> Void)?
     var commits = 0
+    var backend = "Test"
+    var onCommit: (() -> Void)?
 
-    func start(locale: Locale, microphone: Microphone, channel: Int,
+    func start(locale: Locale, microphone: Microphone, channel: Int, pickup: VoicePickup,
                update: @escaping @MainActor (String) -> Void,
-               level: @escaping @MainActor (Float) -> Void,
+               level: @escaping @MainActor (Float, Bool) -> Void,
                finish: @escaping @MainActor (Error?) -> Void) async throws -> String {
         self.update = update
-        self.level = level
+        self.level = { level($0, $0 >= pickup.threshold) }
         self.finish = finish
-        return "Test"
+        return backend
     }
 
     var onFlush: (() async -> Void)?
     func flush() async { await onFlush?() }
-    func commit() -> Bool { commits += 1; return true }
+    func commit() -> Bool { commits += 1; onCommit?(); return true }
     func stop() {}
 }
 
 final class SpeechTests: XCTestCase {
+    @MainActor
+    func testStreamingStartsCompleteClausesOnceAndKeepsListening() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let input = FakeInput()
+        let voice = try await testInput(input, defaults)
+        defer { voice.stop() }
+        var commands = [String]()
+        voice.onPrefix = { commands.append($0) }
+        voice.onUtterance = { commands.append($0) }
+        input.update?("Open Saf")
+        input.update?("Open Safari and then")
+        XCTAssertEqual(commands, [])
+        input.update?("Open Safari and then go to You")
+        XCTAssertEqual(commands, ["Open Safari"])
+        input.update?("Open Safari and then go to YouTube and search for piano")
+        input.update?("Open Safari, and then go to YouTube and search for piano lessons")
+        XCTAssertEqual(commands, ["Open Safari", "go to YouTube"])
+        XCTAssertTrue(voice.hearing)
+        try await Task.sleep(for: .milliseconds(1050))
+        XCTAssertEqual(commands, ["Open Safari", "go to YouTube", "search for piano lessons"])
+        XCTAssertEqual(input.commits, 1)
+        XCTAssertTrue(voice.active)
+    }
     private static let usb = Microphone(id: "fixture", name: "Vocaster One USB", device: 42, channels: 10)
 
     @MainActor
@@ -95,7 +122,7 @@ final class SpeechTests: XCTestCase {
         input.update?("Can you hear me")
         input.onFlush = { input.update?("Can you hear me?") }
         try await Task.sleep(for: .milliseconds(1010))
-        XCTAssertEqual(session.phase, .thinking)
+        XCTAssertEqual(session.phase, .listening, "A local greeting never waits for a model")
         XCTAssertEqual(voice.caption, "Can you hear me?")
         XCTAssertEqual(session.note, "Yes, I can hear you.")
         try await Task.sleep(for: .milliseconds(400))
@@ -136,6 +163,49 @@ final class SpeechTests: XCTestCase {
     }
 
     @MainActor
+    func testWhisperGateToOrderedVoiceCommands() async throws {
+        guard let file = ProcessInfo.processInfo.environment["SKYFLOE_SPEECH_NAVIGATION"], SpeechModel.small.installed
+        else { throw XCTSkip("Set up Whisper Small and the spoken navigation clip.") }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let input = FakeInput()
+        input.backend = SpeechModel.small.rawValue
+        let voice = try await testInput(input, defaults)
+        var commands = [String]()
+        var partials = [String]()
+        let stream = WhisperStream(model: .small, locale: Locale(identifier: "en-US"), update: { text in
+            partials.append(text)
+            input.update?(text)
+        }, failure: { XCTFail($0.localizedDescription) })
+        defer { stream.stop(); voice.stop() }
+        addTeardownBlock { await WhisperDecoder.shared.unload() }
+        try await WhisperDecoder.shared.load(.small)
+        input.onFlush = { await stream.flush() }
+        input.onCommit = { stream.commit() }
+        voice.onPrefix = { commands.append(SpokenIntent.clean($0)) }
+        voice.onUtterance = { commands.append(SpokenIntent.clean($0)) }
+        let gate = SpeechGate(.nearby)
+        let mono = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let audio = try WhisperTests.audio(file) + Array(repeating: Float(0), count: 24_000)
+        let strideSize = 512
+        for offset in stride(from: 0, to: audio.count, by: strideSize) {
+            let frame = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(strideSize)))
+            let block = audio[offset..<min(audio.count, offset + strideSize)]
+            frame.frameLength = AVAudioFrameCount(block.count)
+            block.withUnsafeBufferPointer { frame.floatChannelData![0].update(from: $0.baseAddress!, count: block.count) }
+            let rms = sqrt(block.reduce(Float(0)) { $0 + $1 * $1 } / Float(block.count))
+            gate.append(frame, rms: rms, send: stream.append)
+            input.level?(rms)
+            try await Task.sleep(for: .milliseconds(32))
+        }
+        print("Whisper live sequence · \(partials) · \(commands)")
+        XCTAssertEqual(commands, ["open safari", "go to youtube", "search for piano lessons"])
+        XCTAssertEqual(input.commits, 1)
+        XCTAssertTrue(voice.active)
+    }
+
+    @MainActor
     func testLocalSpeechFromTenChannelAudio() async throws {
         guard #available(macOS 26, *),
               let path = ProcessInfo.processInfo.environment["SKYFLOE_SPEECH_FIXTURE"] else {
@@ -170,7 +240,10 @@ final class SpeechTests: XCTestCase {
         let frames = 2400
         let sourceRate = file.processingFormat.sampleRate / usbFormat.sampleRate
         let chunks = Int(Double(file.length) / sourceRate) / frames + 1
-        for turn in 1...2 {
+        let gate = SpeechGate(.nearby)
+        // The same sentence below the pickup threshold must never reach
+        // captions or dispatch, even if the recognizer knows the phrase.
+        for turn in 0...2 {
             for i in 0..<(chunks + 50) {
                 let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: usbFormat, frameCapacity: AVAudioFrameCount(frames)))
                 buffer.frameLength = AVAudioFrameCount(frames)
@@ -178,13 +251,16 @@ final class SpeechTests: XCTestCase {
                 for c in 0..<10 { channels[c].initialize(repeating: 0, count: frames) }
                 for j in 0..<frames {
                     let k = Int(Double(frames * i + j) * sourceRate)
-                    if k < Int(file.length) { channels[4][j] = samples[k] }
+                    if k < Int(file.length) { channels[4][j] = samples[k] * (turn == 0 ? 0.005 : 1) }
                 }
                 let frame = try XCTUnwrap(converter.convert(buffer))
                 input.level?(frame.rms)
-                analyzer.continuation.yield(AnalyzerInput(buffer: frame.audio))
+                gate.append(frame.audio, rms: frame.rms) { audio in
+                    analyzer.continuation.yield(AnalyzerInput(buffer: audio))
+                }
                 try await Task.sleep(for: .milliseconds(50))
             }
+            if turn == 0 { XCTAssertTrue(captions.isEmpty) }
             XCTAssertEqual(commands.count, turn, "Delivered \(commands), captions \(captions)")
         }
         try await analyzer.finish()
@@ -192,7 +268,7 @@ final class SpeechTests: XCTestCase {
         XCTAssertGreaterThan(captions.count, commands.count)
         XCTAssertEqual(commands.count, 2)
         for command in commands {
-            XCTAssertEqual(CalculatorRequest(command)?.buttons, ["All Clear", "5", "Multiply", "3", "Equals"])
+            XCTAssertEqual(SpokenIntent.route(command), .desktop)
         }
     }
 }

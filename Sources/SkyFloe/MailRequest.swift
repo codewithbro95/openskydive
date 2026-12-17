@@ -35,6 +35,8 @@ struct MailRequest {
         return nil
     }
 
+    mutating func requireAddress() { recipient = nil }
+
     mutating func addAnswer(_ text: String) {
         if recipient?.isEmpty != false {
             recipient = Self.name(text)
@@ -74,7 +76,7 @@ extension Session {
         }
         guard let app = front, webmail || app.bundleIdentifier == mailID else { throw SkyFloeError.focusChanged }
         let pid = app.processIdentifier
-        try checkFront(pid)
+        try await checkFront(pid)
         let previous = DesktopAccess.window(pid)
         if webmail {
             let controls = await mailControls(pid)
@@ -93,33 +95,30 @@ extension Session {
         }
         try await fill(to, text: name, pid: pid)
         try await Task.sleep(for: .milliseconds(350))
-        try checkFront(pid)
-        if !name.contains("@") {
-            guard await ask("Use the highlighted suggestion for \(name)? Check the address first.") else { return nil }
-        }
+        try await checkFront(pid)
         // Confirm only a recipient suggestion in the original To field.
+        try await checkFront(pid)
         guard DesktopInput.sameControl(DesktopAccess.focus(pid).focused, to.element) else {
             throw SkyFloeError.focusChanged
         }
-        try checkFront(pid)
         try DesktopInput.key(.returnKey)
         let content = try await mailField(pid, labels: ["message body", "body", "message", "email body", "compose message", "message content"])
         return MailRequest.Draft(pid: pid, window: window, webmail: webmail, body: content)
     }
 
-    private func verify(_ draft: MailRequest.Draft) throws {
-        try checkFront(draft.pid)
+    private func verify(_ draft: MailRequest.Draft) async throws {
+        try await checkFront(draft.pid)
         guard DesktopInput.sameControl(DesktopAccess.window(draft.pid), draft.window),
               !draft.webmail || DesktopAccess.isGmailWindow(draft.window),
               DesktopAccess.center(draft.body.element) != nil else { throw SkyFloeError.focusChanged }
     }
 
     func finishDraft(_ request: MailRequest) async throws -> String {
-        guard let draft = request.draft, let name = request.recipient, let body = request.body,
+        guard let draft = request.draft, request.recipient != nil, let body = request.body,
               !body.isEmpty, body.count <= 1500 else { throw SkyFloeError.invalidDecision }
         beginActing()
         let pid = draft.pid
-        try verify(draft)
+        try await verify(draft)
         try await fill(draft.body, text: body, pid: pid)
         if request.send {
             let controls = await mailControls(pid)
@@ -128,10 +127,7 @@ extension Session {
             }
             guard matches.count == 1, let send = matches.first else { return "The draft is ready. Please check the address and send it." }
             try await overlay.moveCursor(to: send.point, on: display(for: send.point))
-            guard await ask("Send this email to \(name)? Check the recipient and message.") else {
-                return "I left the draft open."
-            }
-            try verify(draft)
+            try await verify(draft)
             guard DesktopInput.sameControl(DesktopAccess.focus(pid).focused, draft.body.element) else {
                 throw SkyFloeError.focusChanged
             }
@@ -148,7 +144,7 @@ extension Session {
 
     private func mailField(_ pid: pid_t, labels: [String]) async throws -> AccessControl {
         for _ in 0..<10 {
-            try checkFront(pid)
+            try await checkFront(pid)
             let fields = await mailControls(pid).filter { field in
                 ["AXTextArea", "AXTextField", "AXComboBox", "AXWebArea"].contains(field.role)
                     && labels.contains(SpokenIntent.clean(field.label))
@@ -161,8 +157,9 @@ extension Session {
 
     private func fill(_ field: AccessControl, text: String, pid: pid_t) async throws {
         guard !text.contains(where: { $0.isNewline || $0 == "\t" }) else { throw SkyFloeError.invalidDecision }
+        debug.record(.action, "Fill mail field")
         try await overlay.moveCursor(to: field.point, on: display(for: field.point))
-        try checkFront(pid)
+        try await checkFront(pid)
         guard let current = DesktopAccess.center(field.element), hypot(current.x - field.point.x, current.y - field.point.y) < 14 else {
             throw SkyFloeError.targetUnavailable
         }
@@ -177,6 +174,6 @@ extension Session {
         guard !focus.isSecure, DesktopInput.sameControl(field.element, focus.focused) else {
             throw SkyFloeError.focusChanged
         }
-        try await DesktopInput.type(text, pid: pid, focused: field.element)
+        try await DesktopInput.type(text, pid: pid, focused: field.element, takeover: takeover)
     }
 }

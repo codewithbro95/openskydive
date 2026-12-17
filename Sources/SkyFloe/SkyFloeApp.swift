@@ -18,18 +18,18 @@ struct SkyFloeApp: App {
             .keyboardShortcut("l", modifiers: [.command, .shift])
             Button("Stop Task") { delegate.session.receive("cancel") }
                 .disabled(!delegate.session.phase.isWorking)
-            Button("Clear Screen Note") { delegate.session.clearNote() }
+            Button("Clear Note and Sketch") { delegate.session.clearNote() }
+            Button("Show Debug Log") { delegate.session.showDebugLog() }
             Divider()
-            SettingsLink { Label("Settings…", systemImage: "gearshape") }
+            Button("Settings…") { delegate.showPreferences() }
                 .keyboardShortcut(",", modifiers: .command)
             Divider()
             Button("Quit SkyFloe") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         }
-
-        Settings {
-            SetupView(session: delegate.session)
-                .preferredColorScheme(.dark)
-                .onAppear { NSApp.activate() }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { delegate.showPreferences() }.keyboardShortcut(",", modifiers: .command)
+            }
         }
     }
 }
@@ -38,6 +38,9 @@ struct SkyFloeApp: App {
 private final class SkyFloeDelegate: NSObject, NSApplicationDelegate {
     let session = Session()
     private let shortcuts = DesktopShortcuts()
+    private lazy var preferences = SettingsWindow(session: session)
+
+    func showPreferences() { preferences.present() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         shortcuts.install { [weak self] in
@@ -52,8 +55,19 @@ private final class SkyFloeDelegate: NSObject, NSApplicationDelegate {
         session.showHUD()
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        session.stop()
+        // Release Metal resources before the whisper runtime shuts down.
+        Task {
+            await WhisperDecoder.shared.unload()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         session.showHUD()
+        showPreferences()
         return false
     }
 }

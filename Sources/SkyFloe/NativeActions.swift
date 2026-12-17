@@ -5,6 +5,7 @@ extension Session {
     func openVisibly(_ url: URL) async throws {
         beginActing()
         let name = url.deletingPathExtension().lastPathComponent
+        debug.record(.action, "Open \(name)")
         let bundleID = Bundle(url: url)?.bundleIdentifier
         let screens = NSScreen.screens
         let names = [name, FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")]
@@ -14,35 +15,31 @@ extension Session {
             item = await DesktopAccess.dockTarget(pid: dock.processIdentifier, appURL: url, names: names,
                                                  displays: screens.map { CGDisplayBounds($0.displayID) })
         }
-        try Task.checkCancellation()
+        try await takeover.checkpoint()
         defer { overlay.hideLaunchTile() }
-        var pressed = false
         if let item, let screen = screens.first(where: { CGDisplayBounds($0.displayID).contains(item.point) }) {
             overlay.move(to: screen.displayID)
             try await overlay.moveCursor(to: item.point, on: screen.displayID)
-            try Task.checkCancellation()
-            pressed = AXUIElementPerformAction(item.element, kAXPressAction as CFString) == .success
+            try await takeover.checkpoint()
         } else if let screen = NSScreen.main ?? screens.first {
             let icon = NSWorkspace.shared.icon(forFile: url.path)
             let point = overlay.showLaunchTile(icon: icon, name: name, on: screen)
             try await overlay.moveCursor(to: point, on: screen.displayID)
         }
-        try Task.checkCancellation()
+        try await takeover.checkpoint()
         overlay.pulseCursor()
-        if !pressed { try await DesktopInput.launch(url) }
-        try await Task.sleep(for: .milliseconds(150))
+        // A Dock icon may move or change while the cursor travels. Launch
+        // the resolved bundle directly, even when showing its Dock location.
+        try await DesktopInput.launch(url)
         if let bundleID {
-            for _ in 0..<18 {
-                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID { return }
-                try await Task.sleep(for: .milliseconds(55))
-            }
-            if pressed { try await DesktopInput.launch(url) }
+            let launched = try await currentApp(bundleID)
+            debug.record(.verification, "Frontmost app · \(launched.localizedName ?? name)")
         }
     }
 
     private func currentApp(_ id: String) async throws -> NSRunningApplication {
         for _ in 0..<34 {
-            try Task.checkCancellation()
+            try await takeover.checkpoint()
             if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == id { return app }
             try await Task.sleep(for: .milliseconds(65))
         }
@@ -53,87 +50,25 @@ extension Session {
         NSScreen.screens.first { CGDisplayBounds($0.displayID).contains(point) }?.displayID ?? CGMainDisplayID()
     }
 
-    func checkFront(_ pid: pid_t) throws {
-        try Task.checkCancellation()
+    func checkFront(_ pid: pid_t) async throws {
+        try await takeover.checkpoint()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { throw SkyFloeError.focusChanged }
     }
 
     func press(_ control: AccessControl, in pid: pid_t) async throws {
-        try checkFront(pid)
-        guard let point = DesktopAccess.center(control.element) else { throw SkyFloeError.targetUnavailable }
+        try await checkFront(pid)
+        let point = try DesktopAccess.validate(control, pid: pid)
         let id = display(for: point)
         overlay.move(to: id)
         try await overlay.moveCursor(to: point, on: id)
-        try checkFront(pid)
-        guard let live = DesktopAccess.center(control.element), hypot(live.x - point.x, live.y - point.y) < 12,
-              let label = DesktopAccess.label(control.element),
-              String(label.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(80)) == control.label else { throw SkyFloeError.targetUnavailable }
+        try await checkFront(pid)
+        _ = try DesktopAccess.validate(control, pid: pid)
+        debug.record(.action, "Press \(control.label)")
         guard AXUIElementPerformAction(control.element, kAXPressAction as CFString) == .success else {
             throw SkyFloeError.inputFailed
         }
         overlay.pulseCursor()
         try await Task.sleep(for: .milliseconds(90))
-    }
-
-    func calculate(_ request: CalculatorRequest) async throws -> String {
-        guard controlAllowed else { throw SkyFloeError.accessibilityPermission }
-        let identifier = "com.apple.calculator"
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else {
-            throw SkyFloeError.appNotFound("Calculator")
-        }
-        beginActing()
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier != identifier {
-            try await openVisibly(url)
-        }
-        let calculator = try await currentApp(identifier)
-        let pid = calculator.processIdentifier
-        var snapshot = AccessSnapshot.empty
-        for _ in 0..<16 {
-            try checkFront(pid)
-            let bounds = CGDisplayBounds(display(for: frontWindowCenter(pid)))
-            snapshot = await DesktopAccess.snapshot(pid: pid, bounds: bounds)
-            if snapshot.controls.contains(where: { $0.role == "AXButton" && $0.label == "Equals" }) { break }
-            try await Task.sleep(for: .milliseconds(90))
-        }
-        let buttons = snapshot.controls.filter { $0.role == "AXButton" }
-        let initialValue = DesktopAccess.calculatorResult(from: snapshot)
-        var controls = [AccessControl]()
-        for label in request.buttons {
-            if label == "All Clear", initialValue == "0" { continue }
-            let candidates = label == "All Clear" ? ["All Clear", "Clear", "AC", "C"] : [label]
-            guard let control = buttons.first(where: { candidates.contains($0.label) }) else {
-                throw SkyFloeError.runtime("I can’t find \(label). Switch Calculator to Basic mode.")
-            }
-            controls.append(control)
-        }
-        for button in controls { try await press(button, in: pid) }
-        for _ in 0..<8 {
-            try checkFront(pid)
-            let bounds = CGDisplayBounds(display(for: frontWindowCenter(pid)))
-            let result = await DesktopAccess.snapshot(pid: pid, bounds: bounds)
-            if let value = DesktopAccess.calculatorResult(from: result), request.matchesDisplay(value) {
-                try await Task.sleep(for: .milliseconds(95))
-                return "\(request.left) \(request.symbol) \(request.right) = \(value)"
-            }
-            try await Task.sleep(for: .milliseconds(65))
-        }
-        throw SkyFloeError.runtime("I couldn’t read the result in Calculator.")
-    }
-
-    func visit(_ address: URL, browser: String?) async throws -> String {
-        let url: URL?
-        if let browser {
-            url = DesktopInput.installedApp(browser)
-        } else {
-            url = NSWorkspace.shared.urlForApplication(toOpen: address)
-        }
-        guard let url else { throw SkyFloeError.appNotFound(browser ?? "your browser") }
-        try await openVisibly(url)
-        try Task.checkCancellation()
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = true
-        _ = try await NSWorkspace.shared.open([address], withApplicationAt: url, configuration: config)
-        return "Opened \(address.host ?? "the site")."
     }
 
     func typeInFocusedField(_ text: String) async throws {
@@ -143,6 +78,7 @@ extension Session {
         }
         beginActing()
         let pid = app.processIdentifier
+        debug.record(.action, "Type into the selected field")
         let focus = DesktopAccess.focus(pid)
         guard !focus.isSecure, let field = focus.focused, let point = DesktopAccess.center(field) else {
             throw SkyFloeError.runtime("Select a text field first.")
@@ -150,13 +86,66 @@ extension Session {
         try await overlay.moveCursor(to: point, on: display(for: point))
         let action = Decision(action: .type, reason: "Type into the selected field.", text: text)
         try action.validate(in: .control)
-        if case .required = ActionReview.assess(action, role: focus.focusedRole, label: focus.focusedLabel,
-                                               appID: app.bundleIdentifier, editable: focus.editable) {
-            guard await ask(action.reviewDescription) else { throw CancellationError() }
-        }
-        try checkFront(pid)
-        try await DesktopInput.type(text, pid: pid, focused: field)
+        guard focus.editable else { throw SkyFloeError.runtime("Select an editable text field first.") }
+        try await checkFront(pid)
+        try await DesktopInput.type(text, pid: pid, focused: field, takeover: takeover)
         overlay.pulseCursor()
         try await Task.sleep(for: .milliseconds(140))
+    }
+
+    func tryPanel(goal: String, pid: pid_t, client: ModelClient) async throws -> String? {
+        try await checkFront(pid)
+        guard let window = DesktopAccess.window(pid) else { return nil }
+        let bounds = CGDisplayBounds(display(for: frontWindowCenter(pid)))
+        var snapshot = await DesktopAccess.snapshot(pid: pid, bounds: bounds)
+        guard !snapshot.isSecure else { throw SkyFloeError.focusChanged }
+        func buttons(_ state: AccessSnapshot) -> [String] {
+            state.controls.filter { $0.role == "AXButton" }.map(\.label)
+        }
+        guard buttons(snapshot).filter({ Int($0) != nil }).count >= 8 else { return nil }
+        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        func readPanel() async throws -> AccessSnapshot {
+            try await checkFront(pid)
+            let current = await DesktopAccess.snapshot(pid: pid, bounds: bounds)
+            guard !current.isSecure, DesktopInput.sameControl(window, DesktopAccess.window(pid)) else {
+                throw SkyFloeError.focusChanged
+            }
+            return current
+        }
+        var before = DesktopAccess.visibleValues(snapshot)
+        planning: for attempt in 0...1 {
+            beginThinking()
+            let plan = try await client.controls(goal: goal, app: app, buttons: buttons(snapshot), state: before)
+            guard !plan.actions.isEmpty else { return nil }
+            debug.record(.plan, plan.labels.joined(separator: " → "))
+            beginActing()
+            for (index, label) in plan.labels.enumerated() {
+                snapshot = try await readPanel()
+                let live = snapshot.controls.filter { $0.role == "AXButton" && $0.label == label }
+                guard live.count == 1, let button = live.first else { throw SkyFloeError.targetUnavailable }
+                before = DesktopAccess.visibleValues(snapshot)
+                try await press(button, in: pid)
+                if index == 0, attempt == 0, plan.labels.count > 1 {
+                    snapshot = try await readPanel()
+                    // A reset may expose a more complete reset. Ask the model
+                    // to plan from the changed panel before entering any data.
+                    if label == plan.preparation, !buttons(snapshot).contains(label) {
+                        before = DesktopAccess.visibleValues(snapshot)
+                        debug.record(.verification, "Panel changed · refreshing the plan")
+                        continue planning
+                    }
+                }
+            }
+            break
+        }
+        for _ in 0..<10 {
+            snapshot = try await readPanel()
+            if let value = ControlPlan.output(from: DesktopAccess.visibleValues(snapshot), before: before) {
+                debug.record(.verification, "Read display · \(value)")
+                return value
+            }
+            try await Task.sleep(for: .milliseconds(65))
+        }
+        throw SkyFloeError.runtime("I couldn’t verify the new display value.")
     }
 }

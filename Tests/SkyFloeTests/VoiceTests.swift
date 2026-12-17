@@ -2,33 +2,42 @@ import XCTest
 @testable import SkyFloe
 
 final class VoiceTests: XCTestCase {
-    func testSpokenCalculatorExamplesUseRealButtonNames() throws {
+    func testSpokenArithmeticGoesToPlanner() throws {
         for phrase in ["Can you calculate what is five times three?", "5 × 3", "5 x 3", "What's 5*3?",
                        "Hey SkyFloe, could you multiply five by three?", "Hey Sky Flow, multiply five by three.", "Open Calculator and calculate 5 times 3.",
-                       "How much is five times three for me?", "What’s five times three?"] {
-            let calculation = try XCTUnwrap(CalculatorRequest(phrase), phrase)
-            XCTAssertEqual(calculation.buttons, ["All Clear", "5", "Multiply", "3", "Equals"], phrase)
-            XCTAssertTrue(calculation.matchesDisplay("15"))
-            XCTAssertFalse(calculation.matchesDisplay("3"))
+                       "How much is five times three for me?", "What’s five times three?", "Multiply 5 times 3.",
+                       "Open calculator and multiply five times three."] {
+            XCTAssertEqual(SpokenIntent.route(phrase), .desktop, phrase)
         }
-        XCTAssertNil(CalculatorRequest("Type five times three"))
-        XCTAssertNil(CalculatorRequest("What's five times three plus two?"))
-        XCTAssertNil(CalculatorRequest("Click five times"))
     }
 
-    func testDecimalAndSpokenNumbers() throws {
-        let number = try XCTUnwrap(CalculatorRequest("one hundred and twenty-three point five minus twenty"))
-        XCTAssertEqual(number.left, "123.5")
-        XCTAssertTrue(number.matchesDisplay("103,5"))
-        XCTAssertTrue(try XCTUnwrap(CalculatorRequest("Divide 6 by 2")).matchesDisplay("3"))
-        XCTAssertEqual(DesktopAccess.calculatorNumber("5×3=15"), "15")
-        XCTAssertNil(DesktopAccess.calculatorNumber("5×3"))
-        XCTAssertNil(DesktopAccess.calculatorNumber("5+3"))
+    func testConversationCannotFallThroughIntoDesktopControl() {
+        for phrase in ["Hey, how you doing?", "I'm doing well, thanks", "That's interesting", "Tell me a joke",
+                       "I use Calculator a lot", "What apps can you open?", "What is a button?",
+                       "Write a poem about the ocean", "How does this work?", "And what about tomorrow?", "Close enough", "Check this out", "Start a conversation"] {
+            XCTAssertEqual(SpokenIntent.route(phrase), .conversation, phrase)
+        }
+        for phrase in ["Open Calculator", "Could you click the Clear button?", "I want you to open Notes",
+                       "Multiply 5 times 5", "Scroll down", "Please type hello", "Draft an email"] {
+            XCTAssertEqual(SpokenIntent.route(phrase), .desktop, phrase)
+        }
+        for phrase in ["What's on this screen?", "What do you see?", "What is this app?"] {
+            XCTAssertEqual(SpokenIntent.route(phrase), .screenQuestion, phrase)
+        }
+    }
+
+    func testDisplayVerificationRejectsUnfinishedExpressions() {
+        XCTAssertEqual(ControlPlan.output(from: ["5 × 3 = 15"], before: ["5 × 3"]), "15")
+        XCTAssertNil(ControlPlan.output(from: ["15 × 5 ×"], before: []))
+        XCTAssertNil(ControlPlan.output(from: ["15"], before: ["15"]))
+        XCTAssertNil(ControlPlan.output(from: ["15", "24"], before: []))
     }
 
     func testVoicePausesAndAddressing() {
         XCTAssertGreaterThan(SpokenIntent.silenceMilliseconds(after: "send an email to"),
                              SpokenIntent.silenceMilliseconds(after: "open calculator"))
+        XCTAssertEqual(SpokenIntent.appName("Hey, could you open VS Code?"), "Visual Studio Code")
+        XCTAssertEqual(SpokenIntent.appName("Switch to Spotify."), "Spotify")
         XCTAssertEqual(SpokenIntent.appName("Open the calculator, please."), "Calculator")
         XCTAssertEqual(SpokenIntent.appName("Open up my calculator."), "Calculator")
         XCTAssertGreaterThan(SpokenIntent.silenceMilliseconds(after: "can you calculate what is 5"),

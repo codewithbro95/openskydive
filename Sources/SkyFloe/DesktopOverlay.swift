@@ -3,7 +3,13 @@ import SwiftUI
 
 @MainActor
 final class DesktopOverlay {
+    private let takeover: Takeover
+
+    init(takeover: Takeover) { self.takeover = takeover }
+
     private var panel: NSPanel?
+    private var canvas: NSPanel?
+    private(set) var drawing: Sketch?
     private var pointer: NSPanel?
     private var cursor: NSPanel?
     private var cursorHost: NSHostingView<AgentCursor>?
@@ -22,7 +28,7 @@ final class DesktopOverlay {
             captionPanel?.ignoresMouseEvents = true
             notePanel = host(ScreenNote(session: session).preferredColorScheme(.dark))
         }
-        if let screen { displayID = screen.displayID }
+        if let screen, displayID != screen.displayID { clearSketch(); displayID = screen.displayID }
         place()
         panel?.orderFrontRegardless()
         captionPanel?.orderFrontRegardless()
@@ -30,8 +36,8 @@ final class DesktopOverlay {
     }
 
     func updateNote(_ session: Session) {
-        notePanel?.ignoresMouseEvents = session.review == nil
-        if session.note != nil || session.review != nil {
+        notePanel?.ignoresMouseEvents = !session.takeover.pending
+        if session.note != nil || session.takeover.pending {
             notePanel?.orderFrontRegardless()
         } else {
             notePanel?.orderOut(nil)
@@ -68,6 +74,27 @@ final class DesktopOverlay {
         return result
     }
 
+    func clearSketch() {
+        canvas?.orderOut(nil)
+        canvas = nil
+        drawing = nil
+        place()
+    }
+
+    func draw(_ sketch: Sketch, on screen: NSScreen) {
+        clearSketch()
+        guard !sketch.marks.isEmpty else { return }
+        let panel = makePanel()
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.setFrame(screen.frame, display: false)
+        panel.contentView = SketchView(sketch, size: screen.frame.size, scale: screen.backingScaleFactor)
+        panel.orderFrontRegardless()
+        canvas = panel
+        drawing = sketch
+        move(to: screen.displayID)
+    }
+
     func clearPointer() {
         pointer?.orderOut(nil)
         pointer = nil
@@ -96,6 +123,7 @@ final class DesktopOverlay {
 
     func moveCursor(to quartzPoint: CGPoint, on id: CGDirectDisplayID) async throws {
         guard let screen = NSScreen.screens.first(where: { $0.displayID == id }) else { return }
+        try await takeover.checkpoint()
         let target = screen.appKitPoint(fromQuartz: quartzPoint)
         let offsetX = target.x - 70 > screen.frame.minX ? -70.0 : 70.0
         let offsetY = target.y + 38 < screen.frame.maxY ? 38.0 : -38.0
@@ -122,7 +150,7 @@ final class DesktopOverlay {
         let distance = hypot(target.x - start.x, target.y - start.y)
         let frames = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : min(23, max(7, Int(distance / 23)))
         for frame in 1...frames {
-            try Task.checkCancellation()
+            try await takeover.checkpoint()
             let t = Double(frame) / Double(frames)
             let eased = t * t * (3 - 2 * t)
             let dx = target.x - start.x
@@ -133,6 +161,7 @@ final class DesktopOverlay {
             placeCursor(at: position, panel: cursor)
             if frames > 1 { try await Task.sleep(for: .milliseconds(12)) }
         }
+        try await takeover.checkpoint()
         cursorLocation = target
     }
 
@@ -151,7 +180,10 @@ final class DesktopOverlay {
     }
 
     private func placeCursor(at point: CGPoint, panel: NSPanel) {
-        panel.setFrame(CGRect(x: point.x - 13, y: point.y - 25, width: 36, height: 38), display: true)
+        let side = AgentCursor.side
+        let tip = AgentCursor.tip
+        panel.setFrame(CGRect(x: point.x - tip, y: point.y - side + tip,
+                              width: side, height: side), display: true)
     }
 
     private func place() {
@@ -162,13 +194,14 @@ final class DesktopOverlay {
         captionPanel?.setFrame(CGRect(x: bounds.midX - width / 2, y: bounds.maxY - 201,
                                       width: width, height: 96), display: true)
         let inset = min(102, max(18, bounds.width * 0.065))
-        notePanel?.setFrame(CGRect(x: bounds.minX + inset, y: bounds.maxY - 397, width: 402, height: 200), display: true)
+        notePanel?.setFrame(CGRect(x: bounds.minX + inset, y: drawing == nil ? bounds.maxY - 397 : bounds.minY + 10, width: 402, height: 200), display: true)
     }
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.isOpaque = false
+        panel.hasShadow = false
         panel.backgroundColor = .clear
         panel.level = .statusBar
         panel.hidesOnDeactivate = false
@@ -182,48 +215,62 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-private struct AgentCursor: View {
+struct AgentCursor: View {
+    static let side: CGFloat = 66
+    static let tip: CGFloat = 24
     let pressed: Bool
     @State private var released = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let glow = Color(red: 0.32, green: 0.57, blue: 1)
+        let down = pressed && !released
         ZStack(alignment: .topLeading) {
             Circle()
-                .fill(FlightColors.aqua.opacity(pressed ? 0.24 : 0))
-                .overlay { Circle().strokeBorder(FlightColors.aqua.opacity(pressed ? 1 : 0), lineWidth: 1.7) }
-                .frame(width: 25, height: 25)
-                .scaleEffect(pressed && !released && !reduceMotion ? 0.55 : 1)
-                .opacity(released ? 0 : 1)
+                .strokeBorder(.white.opacity(0.9), lineWidth: 1.15)
+                .shadow(color: glow, radius: 3)
+                .frame(width: 26, height: 26)
+                .scaleEffect(down && !reduceMotion ? 0.52 : 1)
+                .opacity(down ? 1 : 0)
+                .offset(x: Self.tip - 13, y: Self.tip - 13)
             PointerShape()
-                .fill(Color(red: 0.029, green: 0.10, blue: 0.12))
-                .overlay { PointerShape().stroke(Color(red: 0.81, green: 1, blue: 0.95), lineWidth: 1.55) }
-                .shadow(color: .black.opacity(0.45), radius: 1.7, x: 0, y: 1)
-                .frame(width: 14, height: 17)
-                .scaleEffect(pressed && !released && !reduceMotion ? 0.85 : 1, anchor: .topLeading)
-                .offset(x: 13, y: 13)
+                .fill(.black)
+                .overlay {
+                    PointerShape().stroke(.white, style: StrokeStyle(lineWidth: 1.45, lineJoin: .round))
+                }
+                .frame(width: 17, height: 17)
+                .compositingGroup()
+                .shadow(color: glow.opacity(0.88), radius: 4)
+                .shadow(color: glow.opacity(0.62), radius: 10, y: 1)
+                .scaleEffect(down && !reduceMotion ? 0.86 : 1, anchor: .topLeading)
+                .offset(x: Self.tip, y: Self.tip)
         }
-        .frame(width: 36, height: 38, alignment: .topLeading)
+        .frame(width: Self.side, height: Self.side, alignment: .topLeading)
         .task(id: pressed) {
             released = false
             guard pressed else { return }
             do { try await Task.sleep(for: .milliseconds(38)) } catch { return }
-            withAnimation(.easeOut(duration: 0.14)) { released = true }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { released = true }
         }
         .accessibilityHidden(true)
     }
 }
 
-private struct PointerShape: Shape {
+/// Rounded northwest pointer. The short inner edges meet at the concave notch.
+struct PointerShape: Shape {
     func path(in rect: CGRect) -> Path {
-        Path { path in
-            path.move(to: CGPoint(x: 0.5, y: 2))
-            path.addQuadCurve(to: CGPoint(x: 2.5, y: 0.7), control: CGPoint(x: 0, y: -0.5))
-            path.addLine(to: CGPoint(x: rect.width - 0.5, y: rect.height * 0.45))
-            path.addQuadCurve(to: CGPoint(x: rect.width - 1, y: rect.height * 0.61),
-                              control: CGPoint(x: rect.width + 2, y: rect.height * 0.58))
-            path.addLine(to: CGPoint(x: rect.width * 0.56, y: rect.height * 0.62))
-            path.addLine(to: CGPoint(x: rect.width * 0.30, y: rect.height))
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width / 34, y: rect.minY + y * rect.height / 34)
+        }
+        return Path { path in
+            path.move(to: p(1.2, 6.3))
+            path.addCurve(to: p(6.3, 1.2), control1: p(-0.2, 2.8), control2: p(2.8, -0.2))
+            path.addLine(to: p(30.4, 10.1))
+            path.addCurve(to: p(30.2, 17.3), control1: p(34, 11.4), control2: p(34, 16.3))
+            path.addLine(to: p(21.3, 19.8))
+            path.addQuadCurve(to: p(19.8, 21.3), control: p(20.1, 20.1))
+            path.addLine(to: p(17.3, 30.2))
+            path.addCurve(to: p(10.1, 30.4), control1: p(16.3, 34), control2: p(11.4, 34))
             path.closeSubpath()
         }
     }

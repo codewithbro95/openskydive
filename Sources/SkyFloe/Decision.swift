@@ -9,6 +9,7 @@ enum SessionMode: String, CaseIterable, Identifiable {
 }
 
 struct Decision: Codable, Equatable {
+    enum Verification: String, Codable { case initial, confirmed, failed, uncertain }
     enum Action: String, Codable, CaseIterable {
         case click, point, type, key, scroll, open, wait, ask, finish
     }
@@ -19,6 +20,11 @@ struct Decision: Codable, Equatable {
     var x: Int?
     var y: Int?
     var text: String?
+    var observation: String?
+    var plan: [String]?
+    var expectedResult: String?
+    var targetLabel: String?
+    var verification: Verification?
 
     func validate(in mode: SessionMode) throws {
         guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -28,8 +34,9 @@ struct Decision: Codable, Equatable {
         }
         switch action {
         case .click, .point:
+            guard text == nil else { throw SkyFloeError.invalidDecision }
             if let target {
-                guard target > 0 else { throw SkyFloeError.invalidDecision }
+                guard target > 0, x == nil, y == nil else { throw SkyFloeError.invalidDecision }
             } else {
                 guard let x, let y,
                       (0...1000).contains(x), (0...1000).contains(y) else {
@@ -37,22 +44,100 @@ struct Decision: Codable, Equatable {
                 }
             }
         case .type, .open:
+            guard target == nil, x == nil, y == nil else { throw SkyFloeError.invalidDecision }
             guard let text, !text.isEmpty, text.count <= (action == .open ? 90 : 1500),
                   !text.unicodeScalars.contains(where: {
                       CharacterSet.controlCharacters.contains($0) && $0 != "\n" && $0 != "\t"
                   }) else { throw SkyFloeError.invalidDecision }
         case .key:
+            guard target == nil, x == nil, y == nil else { throw SkyFloeError.invalidDecision }
             guard let text, DesktopKey(rawValue: text.lowercased()) != nil else {
                 throw SkyFloeError.invalidDecision
             }
         case .scroll:
+            guard target == nil else { throw SkyFloeError.invalidDecision }
             guard let text, ["up", "down", "left", "right"].contains(text),
                   let x, let y, (0...1000).contains(x), (0...1000).contains(y) else {
                 throw SkyFloeError.invalidDecision
             }
         case .wait, .ask, .finish:
-            break
+            guard target == nil, x == nil, y == nil, text == nil else { throw SkyFloeError.invalidDecision }
         }
+    }
+
+    /// Constrain each action to its own arguments. Model clicks must identify a
+    /// control from this observation. Only local label recognition can click pixels.
+    static func schema(mode: SessionMode, controls: [NamedControl.Candidate],
+                       hasHistory: Bool, requested: Action?) -> [String: Any] {
+        typealias Schema = [String: Any]
+        let sentence: Schema = ["type": "string", "minLength": 1, "maxLength": 120]
+        let coordinate: Schema = ["type": "integer", "minimum": 0, "maximum": 1000]
+        func variant(_ actions: [Action], _ arguments: Schema = [:]) -> Schema {
+            var fields: Schema = [
+                "observation": sentence,
+                "verification": ["type": "string", "enum": hasHistory ? ["confirmed", "failed", "uncertain"] : ["initial"]],
+                "plan": ["type": "array", "minItems": 1, "maxItems": 3,
+                         "items": ["type": "string", "minLength": 1, "maxLength": 120]],
+                "action": ["type": "string", "enum": actions.map(\.rawValue)],
+                "reason": sentence, "expectedResult": sentence
+            ]
+            fields.merge(arguments) { _, arg in arg }
+            return ["type": "object", "properties": fields, "required": fields.keys.sorted(), "additionalProperties": false]
+        }
+        var variants = [Schema]()
+        let pointing = mode == .guide || requested == .point
+        let selectable = controls.filter { pointing || $0.role != "AXStaticText" }
+        if !selectable.isEmpty {
+            let numbered = variant(pointing ? [.point] : [.click], [
+                "target": ["type": "integer", "enum": selectable.map(\.id)],
+                "targetLabel": ["type": "string", "enum": Array(Set(selectable.map(\.label))).sorted()]
+            ])
+            if requested != nil { return numbered }
+            variants.append(numbered)
+        }
+        variants.append(variant([.finish, .ask, .wait]))
+        if pointing { variants.append(variant([.point], ["x": coordinate, "y": coordinate])) }
+        if mode == .control {
+            variants.append(variant([.type, .open], ["text": ["type": "string", "minLength": 1, "maxLength": 1500]]))
+            variants.append(variant([.key], ["text": ["type": "string", "enum": DesktopKey.allCases.map(\.rawValue)]]))
+            variants.append(variant([.scroll], ["x": coordinate, "y": coordinate,
+                "text": ["type": "string", "enum": ["up", "down", "left", "right"]]]))
+        }
+        return ["oneOf": variants]
+    }
+
+    /// Validate the complete model contract before any desktop input. Native
+    /// decisions use the same action validation without model-only metadata.
+    static func decodeModel(_ content: String, mode: SessionMode,
+                            controls: [NamedControl.Candidate], hasHistory: Bool = false) throws -> Self {
+        let data = Data(content.utf8)
+        let fields: Set<String> = ["observation", "verification", "plan", "action", "target", "targetLabel", "x", "y", "text", "reason", "expectedResult"]
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              Set(object.keys).isSubset(of: fields), !object.values.contains(where: { $0 is NSNull }) else { throw SkyFloeError.invalidDecision }
+        let result = try JSONDecoder().decode(Self.self, from: data)
+        try result.validate(in: mode)
+        guard let observation = result.observation, !observation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              observation.count <= 200, let plan = result.plan, (1...3).contains(plan.count),
+              plan.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.count <= 120 }),
+              let expected = result.expectedResult, !expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              expected.count <= 200, let verification = result.verification,
+              hasHistory ? verification != .initial : verification == .initial else { throw SkyFloeError.invalidDecision }
+        if hasHistory, verification != .confirmed, ![.ask, .wait, .point].contains(result.action) {
+            throw SkyFloeError.invalidDecision
+        }
+        if result.action == .click && result.target == nil { throw SkyFloeError.targetUnavailable }
+        if let target = result.target {
+            guard let label = result.targetLabel,
+                  controls.contains(where: { $0.id == target && $0.label == label &&
+                      (result.action != .click || $0.role != "AXStaticText") }) else {
+                throw SkyFloeError.targetUnavailable
+            }
+        } else if result.targetLabel != nil { throw SkyFloeError.invalidDecision }
+        return result
+    }
+
+    var planningDetail: String {
+        "Observed: \(observation ?? "Native request")\nPlan: \((plan ?? [reason]).joined(separator: " → "))\nExpected: \(expectedResult ?? reason)"
     }
 
     func point(in frame: CGRect) -> CGPoint? {
@@ -69,7 +154,7 @@ struct Decision: Codable, Equatable {
             .joined(separator: "|")
     }
 
-    var reviewDescription: String {
+    var actionDescription: String {
         switch action {
         case .type: "Type “\(text ?? "")” into the current field."
         case .key: "Press \(text ?? "") in the current app."
@@ -79,9 +164,9 @@ struct Decision: Codable, Equatable {
     }
 }
 
-enum DesktopKey: String {
+enum DesktopKey: String, CaseIterable {
     case tab, escape, returnKey = "return", space, up, down, left, right
-    case selectAll = "cmd+a", new = "cmd+n", save = "cmd+s", find = "cmd+f"
+    case location = "cmd+l", selectAll = "cmd+a", new = "cmd+n", save = "cmd+s", find = "cmd+f"
     case undo = "cmd+z", nextTab = "ctrl+tab", backspace = "delete"
 
     var code: UInt16 {
@@ -94,6 +179,7 @@ enum DesktopKey: String {
         case .down: 125
         case .left: 123
         case .right: 124
+        case .location: 37
         case .selectAll: 0
         case .new: 45
         case .save: 1
@@ -105,54 +191,12 @@ enum DesktopKey: String {
 
     var flags: CGEventFlags {
         switch self {
-        case .selectAll, .new, .save, .find, .undo: .maskCommand
+        case .location, .selectAll, .new, .save, .find, .undo: .maskCommand
         case .nextTab: .maskControl
         default: []
         }
     }
 
-    var needsReview: Bool {
-        switch self {
-        case .tab, .escape, .up, .down, .left, .right, .nextTab: false
-        default: true
-        }
-    }
-}
-
-enum ActionReview: Equatable {
-    case none
-    case required(String)
-
-    static func assess(
-        _ decision: Decision, role: String?, label: String?, appID: String?, editable: Bool
-    ) -> Self {
-        let sensitiveApp = ["com.apple.Terminal", "com.googlecode.iterm2", "com.apple.systempreferences"]
-            .contains(appID ?? "")
-        let terms = #"\b(send|submit|post|publish|share|buy|purchase|pay|delete|erase|remove|trash|empty|replace|install|authorize|allow|grant|sign in|log ?in|run|execute|confirm|save)\b"#
-        let sensitiveLabel = (label ?? "").range(of: terms, options: [.regularExpression, .caseInsensitive]) != nil
-
-        switch decision.action {
-        case .open:
-            return .required("Switch from the current app to a different app.")
-        case .click:
-            if sensitiveApp || sensitiveLabel || label?.isEmpty != false {
-                return .required("Review this click on your screen.")
-            }
-            // Web controls can assign any effect to an otherwise innocuous label.
-            let knownNativeApps = ["com.apple.calculator", "com.apple.finder", "com.apple.TextEdit", "com.apple.Preview"]
-            let knownRoles = ["AXButton", "AXTextField", "AXTextArea", "AXRadioButton", "AXCheckBox"]
-            return knownNativeApps.contains(appID ?? "") && knownRoles.contains(role ?? "")
-                ? .none : .required("Review this click on your screen.")
-        case .type:
-            return sensitiveApp || !editable || decision.text?.contains(where: \.isNewline) == true
-                ? .required("Review the text and the focused field before typing.") : .none
-        case .key:
-            return sensitiveApp || decision.text.flatMap { DesktopKey(rawValue: $0.lowercased()) }?.needsReview != false
-                ? .required("This key press can trigger an app action.") : .none
-        case .point, .scroll, .wait, .ask, .finish:
-            return .none
-        }
-    }
 }
 
 enum SkyFloeError: LocalizedError {
@@ -171,7 +215,7 @@ enum SkyFloeError: LocalizedError {
         case .targetUnavailable: "The selected control is no longer available."
         case .inputFailed: "macOS could not create the requested input."
         case .appNotFound(let app): "Couldn’t find the installed app “\(app)”."
-        case .runtimeOffline: "Start Ollama locally, then check the connection in Settings."
+        case .runtimeOffline: "Check the provider connection in Settings → Models."
         case .modelUnavailable(let name): "Install the local vision model \(name) in Settings."
         case .runtime(let message), .voiceUnavailable(let message): message
         }

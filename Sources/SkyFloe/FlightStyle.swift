@@ -20,13 +20,17 @@ struct FlightMark: View {
     }()
 
     var body: some View {
-        let volume = reduceMotion ? 0 : voice.volume
+        let volume = reduceMotion || !voice.hearing ? 0 : voice.volume
         let live = voice.enabled || phase.isWorking
         ZStack {
-            Circle()
-                .fill(FlightColors.aqua.opacity(live ? 0.33 + volume * 0.22 : 0.06))
-                .blur(radius: 7)
-                .scaleEffect(1 + volume * 0.21)
+            let halo = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            halo.fill(.white.opacity(live ? 0.14 + volume * 0.55 : 0))
+                .frame(width: 36, height: 36)
+                .blur(radius: 4 + volume * 3)
+                .scaleEffect(1 + volume * 0.26)
+            halo.stroke(.white.opacity(volume * 0.52), lineWidth: 1.15)
+                .frame(width: 36, height: 36)
+                .scaleEffect(1 + volume * 0.31)
             Group {
                 if let logo = Self.logo {
                     Image(nsImage: logo).resizable().scaledToFit()
@@ -35,8 +39,7 @@ struct FlightMark: View {
                         .foregroundStyle(FlightColors.aqua).padding(6)
                 }
             }
-            .scaleEffect(0.94 + volume * 0.09)
-            .rotationEffect(.degrees(!reduceMotion && phase == .acting ? 12 : 0))
+            .scaleEffect(0.94 + volume * 0.07)
         }
         .saturation(live ? 1 : 0.2)
         .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: volume)

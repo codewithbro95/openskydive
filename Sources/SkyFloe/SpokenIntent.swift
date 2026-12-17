@@ -11,25 +11,101 @@ enum SpokenIntent {
     /// the conversational lead-in to a fresh command.
     static func instruction(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"^(?:(?:hey|hi|okay|ok)[, ]+)?sky ?flo[ew][, ]+"#,
+            .replacingOccurrences(of: #"^(?:and then|and|then|now)[, ]+(?=(?:can you |please |open |go to |visit |search |look up |find |click |press |type |play |select |show |navigate |launch |switch |create |scroll ))"#,
+                                  with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"^(?:(?:hey|hi|hello|okay|ok)[, ]+)?sky ?flo[ew][, ]+"#,
+                                  with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"^(?:hey|hi|hello|okay|ok)[, ]+(?=(?:(?:can|could|would) you |please |open |launch |switch to ))"#,
                                   with: "", options: [.regularExpression, .caseInsensitive])
             .replacingOccurrences(of: #"^(?:(?:(?:can|could|would) you|please)[, ]+)+"#,
                                   with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"^(?:i (?:want|need) you to|i'd like you to|i would like you to)\s+"#,
+                                  with: "", options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// Only start a complete, reversible prefix once speech has progressed to
+    /// another instruction. Literal content and provisional trailing words stay intact.
+    static func clauses(_ request: String) -> [String] {
+        let boundary = #"(?i)(?:[,.!?]\s+|\s+)(?:(?:and\s+)?then\s+|and\s+)?(?=(?:please\s+)?(?:open|launch|switch to|go to|visit|navigate to|search|look up|find|click|press|scroll|type|write|create|select|play|show|calculate|multiply|divide|add|subtract)\b)"#
+        let input = instruction(request)
+        if literalText(input) != nil || MailRequest(input) != nil { return [input] }
+        guard let regex = try? NSRegularExpression(pattern: boundary) else { return [input] }
+        var clauses = [String]()
+        var start = input.startIndex
+        for match in regex.matches(in: input, range: NSRange(input.startIndex..., in: input)) {
+            guard let range = Range(match.range, in: input) else { continue }
+            let clause = String(input[start..<range.lowerBound])
+            guard canStream(clause) else { break }
+            clauses.append(clause)
+            start = range.upperBound
+        }
+        clauses.append(String(input[start...]))
+        return clauses
+    }
+
+    static func canStream(_ clause: String) -> Bool {
+        let text = clean(instruction(clause))
+        return appName(clause) != nil || text.range(of: #"^(?:go to|navigate to|visit) .+"#, options: .regularExpression) != nil
+    }
+
+    static func mathRequest(_ text: String) -> Bool {
+        clean(text).range(of: #"\b(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand)\s*(?:times|plus|minus|divided by|multiplied by|×|÷|[+*/-]|x)\s*(?:\d|[a-z])"#, options: .regularExpression) != nil
+    }
+
+    enum Route { case conversation, screenQuestion, desktop }
+
+    /// Conversation is the default. Mentioning an app is not permission to control it.
+    static func route(_ request: String) -> Route {
+        let text = clean(instruction(request))
+        if mathRequest(text), text.range(of: #"^(?:what|how much|calculate|compute|multiply|divide|work out|[0-9]|zero|one|two|three|four|five|six|seven|eight|nine|ten)"#, options: .regularExpression) != nil { return .desktop }
+        if isQuestion(text), refersToScreen(text) { return .screenQuestion }
+        let commands = [
+            #"open|launch|bring up|pull up|bring me to|go to|visit|browse to|take me to|navigate to|switch to"#,
+            #"click|press|tap|point (?:me )?(?:to|at)|show me where|scroll|type|dictate|write here|select"#,
+            #"calculate|compute|multiply|divide|add|subtract|work out"#,
+            #"close|quit|minimize|maximize|resize|move (?:the|this) window|search|look up|find|create|play|show me the|fill|check|uncheck|copy|paste|undo|redo|save"#,
+            #"(?:send|write|draft|compose|prepare) (?:me )?(?:an? |the )?(?:new )?(?:e-?mail|message)|e-?mail"#
+        ]
+        if text.range(of: #"^(?:start (?:a |an )?(?:conversation|story|joke)|check (?:this )?out|open up (?:to|about)|work out (?:with|at)|close (?:enough|call)|email is)\b"#, options: .regularExpression) != nil { return .conversation }
+        if appName(text) != nil { return .desktop }
+        let verbs = "^(?:" + commands.joined(separator: "|") + #")\b"#
+        return text.range(of: verbs, options: .regularExpression) == nil ? .conversation : .desktop
+    }
+
+    static func quickReply(_ request: String) -> String? {
+        let text = clean(instruction(request))
+        if ["can you hear me", "hear me", "are you there"].contains(text) { return "Yes, I can hear you." }
+        let greeting = text.replacingOccurrences(of: #"^(?:hey|hi|hello)(?: skyfloe)?[,! ]*"#,
+                                                 with: "", options: .regularExpression)
+        if ["how are you", "how are you doing", "how you doing", "how's it going", "what's up"].contains(greeting) {
+            return "I’m here and ready. How are you doing?"
+        }
+        if ["hi", "hello", "hey", "hi skyfloe", "hello skyfloe", "hey skyfloe"].contains(text) {
+            return "Hi! How’s it going?"
+        }
+        if ["good morning", "good afternoon", "good evening"].contains(greeting) { return greeting.capitalized + "!" }
+        if ["i'm good", "i'm doing well", "i'm doing great", "i'm fine", "i'm good thanks", "i'm good, thanks"].contains(text) {
+            return "Glad to hear it!"
+        }
+        if ["thanks", "thank you", "thanks skyfloe", "thank you skyfloe"].contains(text) { return "You’re welcome." }
+        return nil
     }
 
     static func silenceMilliseconds(after text: String) -> Int {
         if text == "stop" { return 240 }
+        if quickReply(text) != nil, !["hey", "hey skyfloe", "hi skyfloe"].contains(text) { return 410 }
         // Streaming recognition often emits the first operand separately,
         // especially just after the model starts. Give it time for the rest.
         let instruction = clean(instruction(text))
         if instruction.range(of: #"^(?:calculate|compute|multiply|divide|what is|what's|how much is|work out)\b"#,
                              options: .regularExpression) != nil,
-           CalculatorRequest(instruction) == nil,
+           !mathRequest(instruction),
            instruction.range(of: #"\b(?:[0-9]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand)$"#,
                              options: .regularExpression) != nil { return 2_100 }
         let trailing = ["to", "and", "then", "is", "a", "an", "the", "please", "for", "times", "plus", "minus", "by", "saying", "that", "um", "uh", "open", "type", "calculate", "go", "divided", "multiply", "equals", "hey", "skyfloe"]
         if let last = text.split(separator: " ").last, trailing.contains(String(last)) { return 1_500 }
-        if appName(text) != nil || CalculatorRequest(text) != nil { return 570 }
+        if canStream(text) { return 390 }
+        if mathRequest(text) { return 570 }
         return 890
     }
 
@@ -40,7 +116,7 @@ enum SpokenIntent {
 
     static func refersToScreen(_ request: String) -> Bool {
         let text = clean(request)
-        return text.range(of: #"\b(this|that|these|those|here|there|visible|screen|window|app|button|field|selected|selection|desktop|page|highlighted|looking at|where do i click|what do you see)\b"#, options: .regularExpression) != nil
+        return text.range(of: #"\b(on (?:the|my|this) screen|this (?:screen|window|app|button|field|page)|my (?:screen|desktop)|visible|selected|selection|highlighted|looking at|where do i click|what do you see|what (?:is|does) (?:this|that))\b"#, options: .regularExpression) != nil
     }
 
     static func literalText(_ request: String) -> String? {
@@ -63,13 +139,16 @@ enum SpokenIntent {
     }
 
     static func appName(_ request: String) -> String? {
-        let pattern = #"^(?:(?:hey[,]? skyfloe[,]? |(?:can|could|would) you |please ))*(?:open(?: up)?|launch|start|bring up|pull up)\s+(?:(?:the|my|a)\s+)?([\p{L}\p{N}][\p{L}\p{N} .&+-]{0,60}?)(?:\s+app)?(?:[, ]+(?:please|for me))?[.!?]?$"#
-        let text = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^(?:(?:hey[,]? skyfloe[,]? |(?:can|could|would) you |please ))*(?:open(?: up)?|launch|start|bring up|pull up|switch to|bring me to)\s+(?:(?:the|my|a)\s+)?([\p{L}\p{N}][\p{L}\p{N} .&+-]{0,60}?)(?:\s+app)?(?:[, ]+(?:please|for me))?[.!?]?$"#
+        let text = instruction(request)
         guard let groups = captures(pattern, in: text), let candidate = groups.first,
               candidate.range(of: #"\b(and|then|with|after|before)\b"#, options: [.regularExpression, .caseInsensitive]) == nil else {
             return nil
         }
-        let aliases = ["calculator": "Calculator", "chrome": "Google Chrome", "text edit": "TextEdit", "settings": "System Settings"]
+        let aliases = ["calculator": "Calculator", "chrome": "Google Chrome", "text edit": "TextEdit", "settings": "System Settings",
+                       "vs code": "Visual Studio Code", "v s code": "Visual Studio Code", "vscode": "Visual Studio Code",
+                       "system preferences": "System Settings", "visual studio code": "Visual Studio Code"]
+        if candidate.lowercased() == "whats", clean(text).hasSuffix("whats app") { return "WhatsApp" }
         return aliases[candidate.lowercased()] ?? candidate
     }
 
@@ -79,120 +158,5 @@ enum SpokenIntent {
         return (1..<match.numberOfRanges).compactMap { index in
             Range(match.range(at: index), in: text).map { String(text[$0]) }
         }
-    }
-}
-
-struct CalculatorRequest: Equatable {
-    let left: String
-    let operation: String
-    let right: String
-
-    init?(_ raw: String) {
-        let text = SpokenIntent.instruction(raw).lowercased()
-            .replacingOccurrences(of: "’", with: "'")
-            .replacingOccurrences(of: #"^open (?:the )?calculator[, ]+(?:and |then )*"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?<=\d)\s*x\s*(?=\d)"#, with: "×", options: .regularExpression)
-            .replacingOccurrences(of: #"(?<=[a-z])-(?=[a-z])"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"[, ]+(?:please|for me)[.!?]?$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"^divide (.+?) by (.+)$"#, with: "$1 divided by $2", options: .regularExpression)
-            .replacingOccurrences(of: #"^multiply (.+?) by (.+)$"#, with: "$1 times $2", options: .regularExpression)
-        let pattern = #"^(?:(?:hey[,]? skyfloe[,]?|(?:can|could|would) you|please|calculate|compute|what is|what's|how much is|tell me|work out|in calculator)[, ]+)*(.+?)\s*(multiplied by|divided by|times|plus|minus|over|[×*÷/+−-]|\bx\b)\s*(.+?)(?:\s+(?:equals|equal|for me|in calculator))?[.!?]?$"#
-        guard let parts = SpokenIntent.captures(pattern, in: text), parts.count == 3,
-              let left = Self.number(parts[0]), let right = Self.number(parts[2]) else { return nil }
-        self.left = left
-        self.right = right
-        switch parts[1] {
-        case "times", "multiplied by", "×", "x", "*": operation = "Multiply"
-        case "divided by", "over", "÷", "/": operation = "Divide"
-        case "plus", "+": operation = "Add"
-        default: operation = "Subtract"
-        }
-    }
-
-    var symbol: String {
-        switch operation {
-        case "Multiply": "×"
-        case "Divide": "÷"
-        case "Add": "+"
-        default: "−"
-        }
-    }
-
-    /// Avoid announcing a stale display while Calculator finishes animating.
-    /// The answer shown to the user still comes from the actual app.
-    func matchesDisplay(_ value: String) -> Bool {
-        guard let a = Double(left), let b = Double(right) else { return false }
-        let expected: Double
-        switch operation {
-        case "Multiply": expected = a * b
-        case "Divide": expected = a / b
-        case "Add": expected = a + b
-        default: expected = a - b
-        }
-        guard expected.isFinite else { return false }
-        let text = value.replacingOccurrences(of: "−", with: "-").filter { !$0.isWhitespace }
-        let candidates = [text.replacingOccurrences(of: ",", with: ""),
-                          text.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")]
-        return candidates.compactMap(Double.init).contains { abs($0 - expected) <= max(abs(expected) * 1e-8, 1e-12) }
-    }
-
-    var buttons: [String] {
-        ["All Clear"] + Self.keys(left) + [operation] + Self.keys(right) + ["Equals"]
-    }
-
-    private static func keys(_ operand: String) -> [String] {
-        let digits = operand.drop(while: { $0 == "-" }).map { $0 == "." ? "Point" : String($0) }
-        return operand.hasPrefix("-") ? digits + ["Change Sign"] : digits
-    }
-
-    private static let digits = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
-    private static let teens = ["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
-                                "seventeen", "eighteen", "nineteen"]
-    private static let tens = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
-
-    private static func number(_ input: String) -> String? {
-        let input = input.trimmingCharacters(in: .whitespaces)
-        if input.range(of: #"^-?[0-9]{1,9}(?:\.[0-9]{1,5})?$"#, options: .regularExpression) != nil { return input }
-        var words = input.replacingOccurrences(of: "-", with: " ").split(separator: " ").map(String.init)
-        let negative = words.first == "negative"
-        if negative { words.removeFirst() }
-        let point = words.firstIndex(of: "point") ?? words.count
-        let integer = Array(words.prefix(point)).filter { $0 != "and" }
-        guard !integer.isEmpty, integer.count <= 12, let value = integerValue(integer) else { return nil }
-        let sign = negative ? "-" : ""
-        guard point < words.count else { return sign + String(value) }
-        let fraction = words.dropFirst(point + 1)
-        let numbers = fraction.compactMap { digits.firstIndex(of: $0) }
-        guard (1...5).contains(numbers.count), numbers.count == fraction.count else { return nil }
-        return sign + String(value) + "." + numbers.map(String.init).joined()
-    }
-
-    private static func integerValue(_ words: [String]) -> Int? {
-        if words.count == 1, let digit = digits.firstIndex(of: words[0]) { return digit }
-        if let thousand = words.firstIndex(of: "thousand") {
-            guard thousand > 0, let head = underThousand(Array(words.prefix(thousand))), head > 0,
-                  let tail = underThousand(Array(words.dropFirst(thousand + 1))) else { return nil }
-            return head * 1_000 + tail
-        }
-        return underThousand(words)
-    }
-
-    private static func underThousand(_ words: [String]) -> Int? {
-        if words.count >= 2, words[1] == "hundred", let hundreds = digits.firstIndex(of: words[0]), hundreds > 0,
-           let tail = underHundred(Array(words.dropFirst(2))) {
-            return hundreds * 100 + tail
-        }
-        return underHundred(words)
-    }
-
-    private static func underHundred(_ words: [String]) -> Int? {
-        guard let first = words.first else { return 0 }
-        if words.count == 1, let digit = digits.firstIndex(of: first) { return digit }
-        if words.count == 1, let teen = teens.firstIndex(of: first) { return 10 + teen }
-        if let ten = tens.firstIndex(of: first) {
-            if words.count == 1 { return (ten + 2) * 10 }
-            if words.count == 2, let digit = digits.firstIndex(of: words[1]), digit > 0 { return (ten + 2) * 10 + digit }
-        }
-        return nil
     }
 }

@@ -4,9 +4,9 @@ import Speech
 
 @MainActor
 protocol SpeechInput: AnyObject {
-    func start(locale: Locale, microphone: Microphone, channel: Int,
+    func start(locale: Locale, microphone: Microphone, channel: Int, pickup: VoicePickup,
                update: @escaping @MainActor (String) -> Void,
-               level: @escaping @MainActor (Float) -> Void,
+               level: @escaping @MainActor (Float, Bool) -> Void,
                finish: @escaping @MainActor (Error?) -> Void) async throws -> String
     func flush() async
     func commit() -> Bool
@@ -16,7 +16,7 @@ protocol SpeechInput: AnyObject {
 @MainActor
 final class Dictation: SpeechInput {
     static var authorized: Bool {
-        SFSpeechRecognizer.authorizationStatus() == .authorized &&
+        (SpeechModel.preferred != .apple || SFSpeechRecognizer.authorizationStatus() == .authorized) &&
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
@@ -30,20 +30,29 @@ final class Dictation: SpeechInput {
     private var flushStream: (() async -> Void)?
     private var commitStream: (() -> Void)?
 
-    func start(locale: Locale, microphone: Microphone, channel: Int,
+    func start(locale: Locale, microphone: Microphone, channel: Int, pickup: VoicePickup,
                update: @escaping @MainActor (String) -> Void,
-               level: @escaping @MainActor (Float) -> Void,
+               level: @escaping @MainActor (Float, Bool) -> Void,
                finish: @escaping @MainActor (Error?) -> Void) async throws -> String {
         stop()
         let token = generation
-        let authorized = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+        let speech = SpeechModel.preferred
+        guard await AVCaptureDevice.requestAccess(for: .audio) else {
+            throw SkyFloeError.voiceUnavailable("Allow Microphone in System Settings.")
+        }
+        if speech == .apple {
+            let authorized = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
+            }
+            guard authorized == .authorized else {
+                throw SkyFloeError.voiceUnavailable("Allow Speech Recognition in System Settings.")
+            }
+            await WhisperDecoder.shared.unload()
+        } else {
+            try await WhisperDecoder.shared.load(speech)
         }
         try Task.checkCancellation()
-        guard authorized == .authorized, await AVCaptureDevice.requestAccess(for: .audio) else {
-            throw SkyFloeError.voiceUnavailable("Allow Microphone and Speech Recognition in System Settings.")
-        }
-        try Task.checkCancellation()
+        guard token == generation else { throw CancellationError() }
         let engine = AVAudioEngine()
         let input = engine.inputNode
         if microphone.device != Microphone.systemDefault { try microphone.select(on: input) }
@@ -64,12 +73,23 @@ final class Dictation: SpeechInput {
         // during inference. Use only a model already installed on this Mac.
         var tap: SpeechTap?
         var backend = "Apple Speech"
-        if #available(macOS 26, *), let stream = await SpeechStream.installed(for: locale) {
+        if speech != .apple {
+            guard let mono = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1) else {
+                throw SkyFloeError.voiceUnavailable("Whisper needs mono audio at 16 kHz.")
+            }
+            let stream = WhisperStream(model: speech, locale: locale, update: report, failure: failed)
+            let converter = try SpeechAudio(input: format, channel: channel, output: mono)
+            tap = SpeechTap(converter: converter, pickup: pickup, level: level, failure: failed, send: stream.append)
+            stopStream = { stream.stop() }
+            flushStream = { await stream.flush() }
+            commitStream = { stream.commit() }
+            backend = speech.rawValue
+        } else if #available(macOS 26, *), let stream = await SpeechStream.installed(for: locale) {
             do {
                 let output = try await stream.start(update: report, failure: failed)
                 try Task.checkCancellation()
                 let converter = try SpeechAudio(input: format, channel: channel, output: output)
-                tap = SpeechTap(converter: converter, level: level, failure: failed) { [sink = stream.continuation] audio in
+                tap = SpeechTap(converter: converter, pickup: pickup, level: level, failure: failed) { [sink = stream.continuation] audio in
                     sink.yield(AnalyzerInput(buffer: audio))
                 }
                 stopStream = { stream.stop() }
@@ -95,7 +115,7 @@ final class Dictation: SpeechInput {
             request.contextualStrings = ["SkyFloe", "Calculator", "TextEdit", "Chrome", "Gmail"]
             self.recognizer = recognizer
             self.request = request
-            tap = SpeechTap(converter: converter, level: level, failure: failed) { request.append($0) }
+            tap = SpeechTap(converter: converter, pickup: pickup, level: level, failure: failed) { request.append($0) }
             recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
                 let text = result?.bestTranscription.formattedString
                 let done = result?.isFinal == true || error != nil
@@ -149,16 +169,19 @@ final class Dictation: SpeechInput {
 
 private final class SpeechTap {
     private let converter: SpeechAudio
+    private let gate: SpeechGate
     private let send: (AVAudioPCMBuffer) -> Void
-    private let level: @MainActor (Float) -> Void
+    private let level: @MainActor (Float, Bool) -> Void
     private let failure: @MainActor (Error) -> Void
     private var peak: Float = 0
+    private var passedGate = false
     private var lastUpdate = ContinuousClock.now
     private var failed = false
 
-    init(converter: SpeechAudio, level: @escaping @MainActor (Float) -> Void,
+    init(converter: SpeechAudio, pickup: VoicePickup, level: @escaping @MainActor (Float, Bool) -> Void,
          failure: @escaping @MainActor (Error) -> Void, send: @escaping (AVAudioPCMBuffer) -> Void) {
         self.converter = converter
+        self.gate = SpeechGate(pickup)
         self.level = level
         self.failure = failure
         self.send = send
@@ -168,14 +191,17 @@ private final class SpeechTap {
         guard !failed else { return }
         do {
             guard let frame = try converter.convert(buffer) else { return }
-            send(frame.audio)
+            gate.append(frame.audio, rms: frame.rms, send: send)
             peak = max(peak, frame.rms)
+            passedGate = passedGate || gate.isOpen
             let now = ContinuousClock.now
             guard lastUpdate.duration(to: now) >= .milliseconds(64) else { return }
             let value = peak
+            let speech = passedGate
+            passedGate = false
             lastUpdate = now
             peak = 0
-            Task { @MainActor [level] in level(value) }
+            Task { @MainActor [level] in level(value, speech) }
         } catch {
             failed = true
             Task { @MainActor [failure] in failure(error) }
